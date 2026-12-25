@@ -160,6 +160,15 @@ jobs:
             dist/*-arm64.exe.sha256
           if-no-files-found: error
 
+      - uses: actions/upload-artifact@v7
+        if: matrix.arch == 'x64'
+        with:
+          name: rustcord-windows-x64
+          path: |
+            target/release/rustcord.exe
+            dist/RustCordSetup-*.exe
+          if-no-files-found: error
+
   test:
     if: *once
     strategy: *machines
