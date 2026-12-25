@@ -502,6 +502,14 @@ impl Target {
 }
 
 /// What lasts for the whole share, whatever it shows: its clock, its preview and its sound.
+enum ShareAudio {
+    System(audio_linux::Worker),
+    Device {
+        device_id: Option<String>,
+        _worker: super::device_audio::DeviceAudio,
+    },
+}
+
 struct Session<'a> {
     shared: &'a Shared,
     send: &'a tokio::sync::mpsc::Sender<EncodedFrame>,
@@ -510,31 +518,58 @@ struct Session<'a> {
     publisher: Publisher,
     /// The transport's queue for the share's sound; capturing it runs only while asked for.
     audio_send: Option<tokio::sync::mpsc::Sender<AudioChunk>>,
-    audio: Option<audio_linux::Worker>,
+    audio: Option<ShareAudio>,
 }
 
 impl Session<'_> {
-    /// Capture other applications' sound while `wanted`; stop capturing it otherwise.
-    fn set_audio(&mut self, wanted: bool) {
+    /// Capture the stream's sound while `wanted`: microphone / virtual audio device for a
+    /// Devices share, or other applications' sound for a screen/window share.
+    fn set_audio(&mut self, wanted: bool, is_device: bool) {
         if !wanted {
-            // Joins the capture thread, which then disconnects from the sound server.
+            // Joins the capture thread, which then disconnects from the sound server / device.
             self.audio = None;
-            return;
-        }
-        if self.audio.is_some() {
             return;
         }
         let Some(send) = self.audio_send.clone() else {
             return;
         };
         let shared = self.shared;
+        if is_device {
+            let device_id = super::chosen_input_device();
+            if matches!(
+                &self.audio,
+                Some(ShareAudio::Device { device_id: current, .. }) if current == &device_id
+            ) {
+                return;
+            }
+            self.audio = None;
+            match super::device_audio::DeviceAudio::start(
+                device_id.clone(),
+                send,
+                shared.ready.clone(),
+                shared.audio_epoch.clone(),
+            ) {
+                Ok(worker) => {
+                    self.audio = Some(ShareAudio::Device {
+                        device_id,
+                        _worker: worker,
+                    });
+                }
+                Err(error) => log::warn!("Go Live: device audio could not start ({error})"),
+            }
+            return;
+        }
+        if matches!(self.audio, Some(ShareAudio::System(_))) {
+            return;
+        }
+        self.audio = None;
         match audio_linux::Worker::start(
             send,
             shared.stop.clone(),
             shared.ready.clone(),
             shared.audio_epoch.clone(),
         ) {
-            Ok(worker) => self.audio = Some(worker),
+            Ok(worker) => self.audio = Some(ShareAudio::System(worker)),
             Err(error) => log::warn!("go live: sharing without audio: {error}"),
         }
     }
@@ -590,7 +625,7 @@ pub(super) fn run(
         audio_send,
         audio: None,
     };
-    session.set_audio(target.bound.audio);
+    session.set_audio(target.bound.audio, target.camera.is_some());
     let mut trying: Option<Trying> = None;
     let result = runtime.block_on(async {
         loop {
@@ -614,7 +649,7 @@ pub(super) fn run(
                             trying = Some(Trying { reply, previous });
                             // The old capture's sound is left behind.
                             shared.audio_epoch.fetch_add(1, Ordering::AcqRel);
-                            session.set_audio(target.bound.audio);
+                            session.set_audio(target.bound.audio, target.camera.is_some());
                         }
                         // What runs carries on.
                         Err(error) => {
@@ -636,7 +671,7 @@ pub(super) fn run(
             let _ = reply.send(Err(ended));
             target = previous;
             shared.audio_epoch.fetch_add(1, Ordering::AcqRel);
-            session.set_audio(target.bound.audio);
+            session.set_audio(target.bound.audio, target.camera.is_some());
         }
     });
     shared.ready.store(false, Ordering::Release);
