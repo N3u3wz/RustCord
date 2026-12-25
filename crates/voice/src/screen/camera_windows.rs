@@ -170,12 +170,38 @@ fn frame_size(kind: &IMFMediaType) -> Option<(u32, u32)> {
     (width >= 2 && height >= 2 && width <= 3840 && height <= 2160).then_some((width, height))
 }
 
-/// Open the camera for reading BGRA at the format closest to `want` (width, height):
-/// the largest one not above it, at 24 pictures a second or more where the camera has one.
+/// Rank a camera mode for a requested `(width, height)` and `fps`: keep >= 24 fps, fit
+/// inside the target size (largest fitting first, else smallest larger), prefer natively
+/// convertible formats, then break ties by matching the target frame rate.
+pub(super) fn format_rank(
+    width: u32,
+    height: u32,
+    fps: f64,
+    want: (u32, u32),
+    want_fps: u32,
+    native_pixel: bool,
+) -> (bool, bool, bool, i64, bool, i32) {
+    let fps_ok = fps >= 23.5;
+    let fits = width <= want.0 && height <= want.1;
+    let pixels = i64::from(width) * i64::from(height);
+    let size_score = if fits { pixels } else { -pixels };
+    let target_fps = f64::from(want_fps.max(1));
+    let rate_ok = fps + 2.0 >= target_fps;
+    let rate_close = -((fps - target_fps).abs().round() as i32);
+    (fps_ok, fits, native_pixel, size_score, rate_ok, rate_close)
+}
+
+/// Open the camera for reading BGRA at the format closest to `want` (width, height) and
+/// `want_fps`: the largest one not above it, at 24 pictures a second or more where the
+/// camera has one.
 ///
 /// # Safety
 /// Media Foundation must be started on this thread.
-unsafe fn open(id: u64, want: (u32, u32)) -> Result<(Reader, u32, u32), &'static str> {
+unsafe fn open(
+    id: u64,
+    want: (u32, u32),
+    want_fps: u32,
+) -> Result<(Reader, u32, u32), &'static str> {
     // SAFETY: Media Foundation calls on objects created here.
     unsafe {
         let (activate, _, _) = activates()?
@@ -194,23 +220,13 @@ unsafe fn open(id: u64, want: (u32, u32)) -> Result<(Reader, u32, u32), &'static
             .map_err(|_| OPEN_FAILED)?;
         let reader = MFCreateSourceReaderFromMediaSource(&source.0, &attributes)
             .map_err(|_| OPEN_FAILED)?;
-        let mut best: Option<(IMFMediaType, i64)> = None;
+        let mut best: Option<(IMFMediaType, _)> = None;
         for index in 0..256 {
             let Ok(kind) = reader.GetNativeMediaType(STREAM, index) else { break };
             let Some((width, height)) = frame_size(&kind) else { continue };
             let rate = kind.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(0);
             let fps = (rate >> 32) as f64 / f64::from((rate as u32).max(1));
-            let pixels = i64::from(width) * i64::from(height);
-            let fits = width <= want.0 && height <= want.1;
-            // Formats that fit rank by size; larger ones rank below every fitting one,
-            // smallest first. A slow format loses to any normal one of its group.
-            let mut score = if fits { pixels } else { -pixels };
-            if fps < 23.5 {
-                score -= 1 << 40;
-            }
-            if !fits {
-                score -= 1 << 36;
-            }
+            let score = format_rank(width, height, fps, want, want_fps, true);
             if best.as_ref().is_none_or(|(_, top)| score > *top) {
                 best = Some((kind, score));
             }
@@ -242,13 +258,23 @@ unsafe fn open(id: u64, want: (u32, u32)) -> Result<(Reader, u32, u32), &'static
 /// The size the camera will deliver when asked for `want` (blocking: opens the camera
 /// briefly).
 pub(crate) fn size(id: u64, want: (u32, u32)) -> Result<(u32, u32), &'static str> {
+    size_for(id, want, 30)
+}
+
+/// The size the camera will deliver when asked for `want` and `want_fps` (blocking: opens
+/// the camera briefly).
+pub(crate) fn size_for(
+    id: u64,
+    want: (u32, u32),
+    want_fps: u32,
+) -> Result<(u32, u32), &'static str> {
     on_thread("rustcord-camera-probe", move || {
         let _runtime = Runtime::open()?;
         // SAFETY: COM and Media Foundation run on this thread for the call.
-        match unsafe { open(id, want) } {
+        match unsafe { open(id, want, want_fps) } {
             Ok((_reader, width, height)) => Ok((width, height)),
             // SAFETY: As above.
-            Err(NOT_FOUND) => unsafe { super::camera_dshow::size(id, want) },
+            Err(NOT_FOUND) => unsafe { super::camera_dshow::size(id, want, want_fps) },
             Err(error) => Err(error),
         }
     })
@@ -336,7 +362,18 @@ pub(crate) struct Outputs {
 
 impl Camera {
     /// Open the camera and start reading. Returns once it is open (or failed to).
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(crate) fn start(id: u64, want: (u32, u32), outputs: Outputs) -> Result<Self, &'static str> {
+        Self::start_for(id, want, 30, outputs)
+    }
+
+    /// Open the camera preferring a mode matching `want` and `want_fps`.
+    pub(crate) fn start_for(
+        id: u64,
+        want: (u32, u32),
+        want_fps: u32,
+        outputs: Outputs,
+    ) -> Result<Self, &'static str> {
         let halt = Arc::new(AtomicBool::new(false));
         let stopping = halt.clone();
         let (opened_send, opened) = std::sync::mpsc::sync_channel::<Result<(), &'static str>>(1);
@@ -345,7 +382,10 @@ impl Camera {
             .spawn(move || {
                 let runtime = Runtime::open();
                 // SAFETY: Media Foundation runs on this thread until the end of the closure.
-                let reader = runtime.as_ref().map_err(|e| *e).and_then(|_| unsafe { open(id, want) });
+                let reader = runtime
+                    .as_ref()
+                    .map_err(|e| *e)
+                    .and_then(|_| unsafe { open(id, want, want_fps) });
                 let (reader, width, height) = match reader {
                     Ok(reader) => {
                         let _ = opened_send.send(Ok(()));
@@ -354,7 +394,16 @@ impl Camera {
                     // Not a Media Foundation camera: one only DirectShow offers.
                     Err(NOT_FOUND) => {
                         // SAFETY: COM runs on this thread until the end of the closure.
-                        unsafe { super::camera_dshow::run(id, want, outputs, &stopping, opened_send) };
+                        unsafe {
+                            super::camera_dshow::run(
+                                id,
+                                want,
+                                want_fps,
+                                outputs,
+                                &stopping,
+                                opened_send,
+                            )
+                        };
                         drop(runtime);
                         return;
                     }
@@ -414,5 +463,34 @@ impl Camera {
             .recv_timeout(std::time::Duration::from_secs(10))
             .map_err(|_| OPEN_FAILED)??;
         Ok(Self { halt })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_rank_prefers_matching_size_and_target_fps() {
+        // Same resolution at 60 fps requested: 60 fps beats 30 fps.
+        assert!(
+            format_rank(1920, 1080, 60.0, (1920, 1080), 60, true)
+                > format_rank(1920, 1080, 30.0, (1920, 1080), 60, true)
+        );
+        // Same resolution at 30 fps requested: 30 fps beats 60 fps.
+        assert!(
+            format_rank(1280, 720, 30.0, (1280, 720), 30, true)
+                > format_rank(1280, 720, 60.0, (1280, 720), 30, true)
+        );
+        // Higher fitting resolution still beats lower resolution at higher fps.
+        assert!(
+            format_rank(1920, 1080, 30.0, (1920, 1080), 60, true)
+                > format_rank(1280, 720, 60.0, (1920, 1080), 60, true)
+        );
+        // Native pixel layout beats non-native within the same fit/fps group.
+        assert!(
+            format_rank(1280, 720, 30.0, (1920, 1080), 30, true)
+                > format_rank(1920, 1080, 30.0, (1920, 1080), 30, false)
+        );
     }
 }

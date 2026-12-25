@@ -291,19 +291,23 @@ impl Drop for Graph {
     }
 }
 
-/// Pick the camera format closest to `want` (as camera_windows.rs does for Media
-/// Foundation: the largest not above it, 24 pictures a second or more, preferring ones
+/// Pick the camera format closest to `want` and `want_fps` (as camera_windows.rs does for
+/// Media Foundation: the largest not above it, 24 pictures a second or more, preferring ones
 /// converted here) and set it. Returns the chosen subtype.
 ///
 /// # Safety
 /// COM must be initialized on this thread.
-unsafe fn choose_format(config: &IAMStreamConfig, want: (u32, u32)) -> Option<GUID> {
+unsafe fn choose_format(
+    config: &IAMStreamConfig,
+    want: (u32, u32),
+    want_fps: u32,
+) -> Option<GUID> {
     // SAFETY: Every media type returned is owned by a MediaType and freed.
     unsafe {
         let (mut count, mut size) = (0i32, 0i32);
         config.GetNumberOfCapabilities(&mut count, &mut size).ok()?;
         let mut caps = vec![0u8; size.clamp(128, 4096) as usize];
-        let mut best: Option<(MediaType, i64)> = None;
+        let mut best: Option<(MediaType, _)> = None;
         for index in 0..count.min(256) {
             let mut kind = std::ptr::null_mut();
             if config
@@ -319,18 +323,14 @@ unsafe fn choose_format(config: &IAMStreamConfig, want: (u32, u32)) -> Option<GU
             let Some(info) = describe(&*kind.0) else {
                 continue;
             };
-            let pixels = i64::from(info.width) * i64::from(info.height);
-            let fits = info.width <= want.0 && info.height <= want.1;
-            let mut score = if fits { pixels } else { -pixels };
-            if info.fps < 23.5 {
-                score -= 1 << 40;
-            }
-            if !fits {
-                score -= 1 << 36;
-            }
-            if Pixel::of(&(*kind.0).subtype).is_none() {
-                score -= 1 << 32;
-            }
+            let score = super::camera::format_rank(
+                info.width,
+                info.height,
+                info.fps,
+                want,
+                want_fps,
+                Pixel::of(&(*kind.0).subtype).is_some(),
+            );
             if best.as_ref().is_none_or(|(_, top)| score > *top) {
                 best = Some((kind, score));
             }
@@ -349,7 +349,7 @@ unsafe fn choose_format(config: &IAMStreamConfig, want: (u32, u32)) -> Option<GU
 ///
 /// # Safety
 /// COM must be initialized on this thread.
-unsafe fn build(id: u64, want: (u32, u32)) -> Result<Graph, &'static str> {
+unsafe fn build(id: u64, want: (u32, u32), want_fps: u32) -> Result<Graph, &'static str> {
     // SAFETY: DirectShow calls on objects created here.
     unsafe {
         let entry = entries()
@@ -387,7 +387,7 @@ unsafe fn build(id: u64, want: (u32, u32)) -> Result<Graph, &'static str> {
                 && !config.is_null()
             {
                 let config = IAMStreamConfig::from_raw(config);
-                subtype = choose_format(&config, want);
+                subtype = choose_format(&config, want, want_fps);
                 break;
             }
         }
@@ -478,13 +478,18 @@ unsafe fn build(id: u64, want: (u32, u32)) -> Result<Graph, &'static str> {
     }
 }
 
-/// The size camera `id` delivers when asked for `want` (connects it briefly).
+/// The size camera `id` delivers when asked for `want` and `want_fps` (connects it
+/// briefly).
 ///
 /// # Safety
 /// COM must be initialized on this thread.
-pub(crate) unsafe fn size(id: u64, want: (u32, u32)) -> Result<(u32, u32), &'static str> {
+pub(crate) unsafe fn size(
+    id: u64,
+    want: (u32, u32),
+    want_fps: u32,
+) -> Result<(u32, u32), &'static str> {
     // SAFETY: Forwarded.
-    let graph = unsafe { build(id, want) }?;
+    let graph = unsafe { build(id, want, want_fps) }?;
     Ok((graph.width, graph.height))
 }
 
@@ -554,6 +559,7 @@ impl ISampleGrabberCB_Impl for Grabber_Impl {
 pub(crate) unsafe fn run(
     id: u64,
     want: (u32, u32),
+    want_fps: u32,
     outputs: Outputs,
     halt: &AtomicBool,
     opened: SyncSender<Result<(), &'static str>>,
@@ -567,7 +573,7 @@ pub(crate) unsafe fn run(
     } = outputs;
     // SAFETY: DirectShow calls on the graph built here, on this thread.
     unsafe {
-        let graph = match build(id, want) {
+        let graph = match build(id, want, want_fps) {
             Ok(graph) => graph,
             Err(error) => {
                 let _ = opened.send(Err(error));
