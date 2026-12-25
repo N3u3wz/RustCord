@@ -647,8 +647,9 @@ pub struct RustCord {
     pub last_call: Option<crate::ui::voice_notice::LastCall>,
     /// The call `last-call.json` holds now.
     pub last_call_saved: Option<crate::ui::voice_notice::LastCall>,
-    /// A call you want to start: waiting for Discord to say whether the DM can be rung.
-    pub call_check: Option<Id>,
+    /// A call you want to start: waiting for Discord to say whether the DM can be rung
+    /// (`silent`: join without ringing the others).
+    pub call_check: Option<(Id, bool)>,
     /// Incoming calls you dismissed here (their popup stays away).
     pub dismissed_calls: std::collections::HashSet<Id>,
     pub call_popout: Option<Box<crate::ui::call_popout::CallPopout>>,
@@ -2501,7 +2502,7 @@ impl RustCord {
                             if video {
                                 self.start_dm_video_call(id);
                             } else {
-                                self.start_dm_call(id);
+                                self.start_dm_call(id, false);
                             }
                         }
                     }
@@ -3344,7 +3345,7 @@ impl RustCord {
         if self.camera_when_connected == Some(id) {
             self.camera_when_connected = None;
         }
-        if self.call_check == Some(id) {
+        if self.call_check.is_some_and(|(c, _)| c == id) {
             self.call_check = None;
         }
         if self.voice.as_ref().is_some_and(|v| v.channel == id) {

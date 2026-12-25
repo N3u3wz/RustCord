@@ -365,8 +365,12 @@ pub struct SharePicker {
     sources: Option<Result<Vec<voice::ScreenSource>, String>>,
     rx: std::sync::mpsc::Receiver<PickerMsg>,
     thumbs: HashMap<String, egui::TextureHandle>,
-    /// The Applications tab (Discord's first) rather than Entire Screen.
-    windows_tab: bool,
+    /// Which tab is shown (Applications, Entire Screen, or Devices).
+    tab: ShareTab,
+    /// Audio input devices for Devices streams (listed off the UI thread when opening).
+    audio_devices: Option<voice::AudioDevices>,
+    /// The Devices tab's Audio Input dropdown while open (the pass it opened on).
+    audio_menu: Option<u64>,
     /// The ⚙ Options menu while open: the frame it opened, and the submenu
     /// shown with the top of the row that opened it.
     options: Option<(u64, Option<(OptionsSub, f32)>)>,
@@ -376,6 +380,14 @@ pub struct SharePicker {
     /// `voice::set_stream_audio_apps` was last told.
     audio_apps: Option<Vec<String>>,
     opened: u64,
+}
+
+/// Which tab is shown in the Go Live picker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShareTab {
+    Applications,
+    Screens,
+    Devices,
 }
 
 /// Custom's submenus in the Options menu, and Stream Audio's (Linux).
@@ -395,6 +407,7 @@ enum Playing {
 
 enum PickerMsg {
     Sources(Result<Vec<voice::ScreenSource>, String>),
+    AudioDevices(voice::AudioDevices),
     Thumb(String, voice::VideoFrame),
 }
 
@@ -585,16 +598,25 @@ impl RustCord {
         if !self.can_go_live() && !self.can_change_stream() {
             return;
         }
-        let windows_tab = LISTS_WINDOWS && self.go_live.as_ref().is_none_or(|g| g.source.is_window);
+        let tab = match self.go_live.as_ref() {
+            Some(g) if g.source.is_device => ShareTab::Devices,
+            Some(g) if !g.source.is_window => ShareTab::Screens,
+            _ if LISTS_WINDOWS => ShareTab::Applications,
+            _ => ShareTab::Screens,
+        };
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = self.ctx.clone();
-        // Listing windows and grabbing a still of each takes a moment: off the UI thread.
+        // Listing windows/devices/audio inputs and grabbing a still of each takes a moment: off the UI thread.
         let _ = std::thread::Builder::new().name("rustcord-share-sources".into()).spawn(move || {
             let sources = voice::screen_sources();
             let list = sources.clone().unwrap_or_default();
             let _ = tx.send(PickerMsg::Sources(sources));
+            let _ = tx.send(PickerMsg::AudioDevices(voice::audio_devices()));
             ctx.request_repaint();
             for s in list {
+                if s.is_device {
+                    continue;
+                }
                 // Discord asks for 447x251 stills.
                 if let Some(f) = voice::screen_thumbnail(&s, 448) {
                     if tx.send(PickerMsg::Thumb(s.id.clone(), f)).is_err() {
@@ -620,7 +642,9 @@ impl RustCord {
             sources: None,
             rx,
             thumbs: HashMap::new(),
-            windows_tab,
+            tab,
+            audio_devices: None,
+            audio_menu: None,
             options: None,
             playing: Playing::Unlisted,
             audio_apps: voice::stream_audio_choice(),
@@ -753,7 +777,8 @@ impl RustCord {
             self.toast(crate::i18n::tr("Join a voice channel to stream."), true);
             return;
         };
-        source.game = self.shares_game(&source.id);
+        source.game = !source.is_device && self.shares_game(&source.id);
+        voice::set_stream_input_device(self.voice_ui.prefs.stream_input_device.clone());
         let key = stream_key(guild, channel, me);
         log::info!("go live: requesting {key}");
         // As web: the stream asks for the call's own region (a server channel's Region
@@ -805,7 +830,8 @@ impl RustCord {
     /// Another source, quality or system audio for the stream that's running. The stream
     /// carries on (Discord isn't asked for a new one); `StreamEvent::Changed` says how it went.
     fn change_go_live(&mut self, mut source: voice::ScreenSource, quality: voice::StreamQuality, audio: bool) {
-        source.game = self.shares_game(&source.id);
+        source.game = !source.is_device && self.shares_game(&source.id);
+        voice::set_stream_input_device(self.voice_ui.prefs.stream_input_device.clone());
         let Some(g) = self.go_live.as_mut().filter(|g| g.changing.is_none()) else { return };
         let Some(h) = &g.handle else { return };
         log::info!("go live: changing {}", g.key);
@@ -1915,6 +1941,8 @@ impl RustCord {
         let mut preset = saved.stream_preset;
         let mut custom = voice::StreamQuality { max_height: saved.stream_resolution, fps: saved.stream_fps };
         let mut mute = saved.mute_stream_audio;
+        let mut input_dev = saved.stream_input_device.clone();
+        let mut input_name = saved.stream_input_name.clone();
         let Some(pk) = self.share_picker.as_mut() else { return };
         if let Playing::Listing(rx) = &pk.playing {
             match rx.try_recv() {
@@ -1927,6 +1955,7 @@ impl RustCord {
         while let Ok(msg) = pk.rx.try_recv() {
             match msg {
                 PickerMsg::Sources(s) => pk.sources = Some(s),
+                PickerMsg::AudioDevices(d) => pk.audio_devices = Some(d),
                 PickerMsg::Thumb(id, f) => {
                     let mut slot = None;
                     upload(ctx, &mut slot, &format!("share-thumb-{id}"), &f);
@@ -1938,11 +1967,12 @@ impl RustCord {
         }
         let screen = ctx.screen_rect();
         let now = ctx.cumulative_pass_nr();
-        // Escape closes the Options menu first, then the window.
-        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && pk.options.take().is_none();
+        // Escape closes open menus first, then the window.
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && pk.audio_menu.take().is_none() && pk.options.take().is_none();
         let mut go: Option<voice::ScreenSource> = None;
         let mut get_nitro = false;
         let mut gear = Rect::NOTHING;
+        let mut audio_dropdown = Rect::NOTHING;
         close |= crate::style::backdrop(ctx, "share_picker_dim", Order::Foreground, 160).clicked() && now > pk.opened + 1;
         let medium = crate::style::medium;
         // Discord's "xl" modal: 960 wide, and inside it the window's height less 80, at most 720.
@@ -1970,11 +2000,16 @@ impl RustCord {
                     let bar = Rect::from_min_size(header.min + vec2(24.0, 16.0), vec2(width - 48.0, 38.0));
                     if LISTS_WINDOWS {
                         p.rect_filled(bar, 12.0, t.bg_tertiary);
-                        let tab_width = (bar.width() - 12.0) / 2.0;
-                        for (i, (windows, label)) in [(true, "Applications"), (false, "Entire Screen")].into_iter().enumerate() {
+                        let tabs = [
+                            (ShareTab::Applications, "Applications"),
+                            (ShareTab::Screens, "Entire Screen"),
+                            (ShareTab::Devices, "Devices"),
+                        ];
+                        let tab_width = (bar.width() - 16.0) / tabs.len() as f32;
+                        for (i, (tab, label)) in tabs.into_iter().enumerate() {
                             let r = Rect::from_min_size(bar.min + vec2(4.0 + i as f32 * (tab_width + 4.0), 4.0), vec2(tab_width, 30.0));
-                            let resp = ui.interact(r, egui::Id::new(("share_tab", windows)), Sense::click());
-                            let on = pk.windows_tab == windows;
+                            let resp = ui.interact(r, egui::Id::new(("share_tab", i)), Sense::click());
+                            let on = pk.tab == tab;
                             if on {
                                 p.rect_filled(r, 8.0, t.surface_high);
                             } else if resp.hovered() {
@@ -1984,14 +2019,19 @@ impl RustCord {
                             let g = p.layout_no_wrap(crate::i18n::tr(label).into(), medium(14.0), fg);
                             let left = r.center().x - (24.0 + g.size().x) / 2.0;
                             let glyph = Rect::from_center_size(pos2(left + 8.0, r.center().y), vec2(16.0, 16.0));
-                            if windows {
-                                paint_window_icon(&p, glyph, fg, if on { t.surface_high } else { t.bg_tertiary });
-                            } else {
-                                p.text(glyph.center(), Align2::CENTER_CENTER, SCREEN, icon_font(16.0), fg);
+                            match tab {
+                                ShareTab::Applications => paint_window_icon(&p, glyph, fg, if on { t.surface_high } else { t.bg_tertiary }),
+                                ShareTab::Screens => {
+                                    p.text(glyph.center(), Align2::CENTER_CENTER, SCREEN, icon_font(16.0), fg);
+                                }
+                                ShareTab::Devices => {
+                                    p.text(glyph.center(), Align2::CENTER_CENTER, crate::camera::CAMERA, icon_font(16.0), fg);
+                                }
                             }
                             p.galley(pos2(left + 24.0, r.center().y - g.size().y / 2.0), g, fg);
                             if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                pk.windows_tab = windows;
+                                pk.tab = tab;
+                                pk.audio_menu = None;
                             }
                         }
                     } else {
@@ -2011,6 +2051,75 @@ impl RustCord {
                         crate::ui::scroll::vertical().id_salt("share_sources").auto_shrink([false, false]).max_height(content_height).show(ui, |ui| {
                             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                             ui.add_space(8.0);
+                            let audio_label = {
+                                if mute {
+                                    crate::i18n::tr("Muted (Video only)").to_string()
+                                } else if let Some(id) = input_dev.as_deref() {
+                                    pk.audio_devices
+                                        .as_ref()
+                                        .and_then(|d| d.inputs.iter().find(|i| i.id == id).map(|i| i.name.clone()))
+                                        .unwrap_or_else(|| match input_name.as_deref() {
+                                            Some(name) => format!("{name} ({})", crate::i18n::tr("Unavailable")),
+                                            None => crate::i18n::tr("Unavailable device").to_string(),
+                                        })
+                                } else {
+                                    match pk.audio_devices.as_ref().and_then(|d| d.default_input.as_deref()) {
+                                        Some(def) => format!("{} ({def})", crate::i18n::tr("Default Microphone")),
+                                        None => crate::i18n::tr("Default Microphone").to_string(),
+                                    }
+                                }
+                            };
+                            if pk.tab == ShareTab::Devices {
+                                // Audio Input selector bar for virtual camera / capture card pairing (e.g. OBS + VB-Cable).
+                                let (bar_row, _) = ui.allocate_exact_size(vec2(width, 38.0), Sense::hover());
+                                let bar_rect = Rect::from_min_max(pos2(bar_row.left() + 24.0, bar_row.top()), pos2(bar_row.right() - 24.0, bar_row.bottom()));
+                                let p = ui.painter().clone();
+                                p.rect(bar_rect, 8.0, t.bg_tertiary, Stroke::new(1.0_f32, t.controls.border));
+                                let mute_rect = Rect::from_min_size(pos2(bar_rect.right() - 38.0, bar_rect.top()), vec2(38.0, bar_rect.height()));
+                                let dd_rect = Rect::from_min_max(bar_rect.min, pos2(mute_rect.left() - 1.0, bar_rect.bottom()));
+                                audio_dropdown = dd_rect;
+                                let dd_resp = ui.interact(dd_rect, egui::Id::new("share_device_audio_dd"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                                if pk.audio_menu.is_some() || dd_resp.hovered() {
+                                    p.rect_filled(dd_rect, Rounding { nw: 8.0, sw: 8.0, ne: 0.0, se: 0.0 }, overlay(0.08));
+                                }
+                                let mic_glyph = if mute { crate::style::icon::MIC_OFF } else { crate::style::icon::MIC };
+                                let mic_color = if mute { crate::ui::voice_menu::MUTED_RED } else { t.header_primary };
+                                p.text(pos2(dd_rect.left() + 18.0, dd_rect.center().y), Align2::CENTER_CENTER, mic_glyph, icon_font(16.0), mic_color);
+                                let heading = p.layout_no_wrap(crate::i18n::tr("Audio Input:").into(), medium(13.0), t.text_muted);
+                                let hx = dd_rect.left() + 34.0;
+                                let hw = heading.size().x;
+                                p.galley(pos2(hx, dd_rect.center().y - heading.size().y / 2.0), heading, t.text_muted);
+                                let val_x = hx + hw + 8.0;
+                                let val_w = (dd_rect.right() - 28.0 - val_x).max(40.0);
+                                let mut job = egui::text::LayoutJob::simple_singleline(audio_label, medium(13.0), if mute { t.text_muted } else { t.header_primary });
+                                job.wrap = egui::text::TextWrapping::truncate_at_width(val_w);
+                                let vg = p.layout_job(job);
+                                p.galley(pos2(val_x, dd_rect.center().y - vg.size().y / 2.0), vg, if mute { t.text_muted } else { t.header_primary });
+                                p.text(pos2(dd_rect.right() - 16.0, dd_rect.center().y), Align2::CENTER_CENTER, crate::style::icon::CHEVRON_DOWN, icon_font(12.0), t.text_muted);
+                                if dd_resp.on_hover_text(crate::i18n::tr("Choose microphone or virtual audio device to stream")).clicked() {
+                                    pk.audio_menu = if pk.audio_menu.is_some() { None } else { Some(now) };
+                                    pk.options = None;
+                                }
+                                // Subtle divider + inline mute toggle button.
+                                p.vline(mute_rect.left() - 0.5, bar_rect.y_range().shrink(6.0), Stroke::new(1.0_f32, t.controls.border));
+                                let mute_resp = ui.interact(mute_rect, egui::Id::new("share_device_audio_mute"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                                if mute_resp.hovered() {
+                                    p.rect_filled(mute_rect, Rounding { nw: 0.0, sw: 0.0, ne: 8.0, se: 8.0 }, overlay(0.10));
+                                }
+                                p.text(
+                                    mute_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    if mute { crate::style::icon::MUTE } else { crate::style::icon::MIC },
+                                    icon_font(16.0),
+                                    if mute { crate::ui::voice_menu::MUTED_RED } else { t.interactive_normal },
+                                );
+                                let mute_tip = if mute { crate::i18n::tr("Unmute stream audio") } else { crate::i18n::tr("Mute stream audio") };
+                                if mute_resp.on_hover_text(mute_tip).clicked() {
+                                    mute = !mute;
+                                    pk.audio_menu = None;
+                                }
+                                ui.add_space(16.0);
+                            }
                             let note = |ui: &mut Ui, text: &str| {
                                 ui.add_space(48.0);
                                 ui.vertical_centered(|ui| ui.label(RichText::new(text).size(14.0).color(t.text_muted)));
@@ -2022,9 +2131,21 @@ impl RustCord {
                                 }
                                 Some(Err(e)) => note(ui, &crate::i18n::trf("Screen sharing isn't available: {e}", &[("e", &e)])),
                                 Some(Ok(list)) => {
-                                    let shown: Vec<&voice::ScreenSource> = list.iter().filter(|s| s.is_window == pk.windows_tab).collect();
+                                    let shown: Vec<&voice::ScreenSource> = list
+                                        .iter()
+                                        .filter(|s| match pk.tab {
+                                            ShareTab::Applications => s.is_window && !s.is_device,
+                                            ShareTab::Screens => !s.is_window && !s.is_device,
+                                            ShareTab::Devices => s.is_device,
+                                        })
+                                        .collect();
                                     if shown.is_empty() {
-                                        note(ui, crate::i18n::tr("Nothing to share here."));
+                                        let empty = if pk.tab == ShareTab::Devices {
+                                            "No cameras or capture devices found."
+                                        } else {
+                                            "Nothing to share here."
+                                        };
+                                        note(ui, crate::i18n::tr(empty));
                                     }
                                     let tile = ((width - 64.0) / 2.0).min(447.0).floor();
                                     let thumb_height = (tile * 9.0 / 16.0).round();
@@ -2078,6 +2199,20 @@ impl RustCord {
                     parts.push((format!("{}fps", quality.fps), false));
                     if mute {
                         parts.push((crate::i18n::tr("Stream Muted").into(), true));
+                    } else if pk.tab == ShareTab::Devices {
+                        let audio_summary = if let Some(id) = input_dev.as_deref() {
+                            pk.audio_devices
+                                .as_ref()
+                                .and_then(|d| d.inputs.iter().find(|i| i.id == id).map(|i| i.name.clone()))
+                                .or_else(|| input_name.clone())
+                                .unwrap_or_else(|| crate::i18n::tr("Unavailable device").into())
+                        } else {
+                            pk.audio_devices
+                                .as_ref()
+                                .and_then(|d| d.default_input.clone())
+                                .unwrap_or_else(|| crate::i18n::tr("Default Microphone").into())
+                        };
+                        parts.push((audio_summary, false));
                     }
                     let (mut x, y) = (row.left(), row.top() + 31.0);
                     for (i, (part, muted)) in parts.into_iter().enumerate() {
@@ -2249,10 +2384,73 @@ impl RustCord {
             voice::set_stream_audio_apps(apps.clone());
             pk.audio_apps = apps;
         }
-        let chosen = (preset, custom.max_height, custom.fps, mute);
+        // The Devices tab's Audio Input dropdown menu, directly under the selector bar.
+        if let Some(opened) = pk.audio_menu {
+            let window = egui::LayerId::new(Order::Foreground, egui::Id::new("share_picker"));
+            let menu_w = audio_dropdown.width().clamp(260.0, 480.0);
+            let menu_resp = egui::Area::new(egui::Id::new("share_device_audio_menu"))
+                .order(Order::Foreground)
+                .pivot(Align2::LEFT_TOP)
+                .fixed_pos(pos2(audio_dropdown.left(), audio_dropdown.bottom() + 4.0))
+                .constrain(true)
+                .show(ctx, |ui| {
+                    ui.ctx().set_sublayer(window, ui.layer_id());
+                    crate::ui::voice_menu::menu_frame(&t).show(ui, |ui| {
+                        ui.set_width(menu_w);
+                        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                        crate::ui::scroll::vertical().id_salt("share_device_audio_list").max_height(260.0).show(ui, |ui| {
+                            menu_heading(ui, &t, crate::i18n::tr("Stream Audio Input"));
+                            let def_detail = pk.audio_devices.as_ref().and_then(|d| d.default_input.as_deref());
+                            if menu_radio(ui, &t, crate::i18n::tr("Default Microphone"), def_detail, input_dev.is_none() && !mute, false, None).clicked() {
+                                input_dev = None;
+                                input_name = None;
+                                mute = false;
+                                pk.audio_menu = None;
+                            }
+                            menu_separator(ui, &t);
+                            match &pk.audio_devices {
+                                None => {
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(10.0);
+                                        ui.spinner();
+                                        ui.label(RichText::new(crate::i18n::tr("Loading audio devices…")).size(13.0).color(t.text_muted));
+                                    });
+                                    ui.add_space(6.0);
+                                }
+                                Some(devices) if devices.inputs.is_empty() => {
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(10.0);
+                                        ui.label(RichText::new(crate::i18n::tr("No audio input devices found.")).size(13.0).color(t.text_muted));
+                                    });
+                                    ui.add_space(6.0);
+                                }
+                                Some(devices) => {
+                                    for dev in &devices.inputs {
+                                        let active = !mute && input_dev.as_deref() == Some(dev.id.as_str());
+                                        if menu_radio(ui, &t, &dev.name, None, active, false, None).clicked() {
+                                            input_dev = Some(dev.id.clone());
+                                            input_name = Some(dev.name.clone());
+                                            mute = false;
+                                            pk.audio_menu = None;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+            let pressed = ctx.input(|i| if i.pointer.primary_pressed() { i.pointer.interact_pos() } else { None });
+            if now > opened && pressed.is_some_and(|at| !menu_resp.response.rect.contains(at) && !audio_dropdown.contains(at)) {
+                pk.audio_menu = None;
+            }
+        }
+        let chosen = (preset, custom.max_height, custom.fps, mute, input_dev.clone(), input_name.clone());
         let prefs = &mut self.voice_ui.prefs;
-        if (prefs.stream_preset, prefs.stream_resolution, prefs.stream_fps, prefs.mute_stream_audio) != chosen {
-            (prefs.stream_preset, prefs.stream_resolution, prefs.stream_fps, prefs.mute_stream_audio) = chosen;
+        if (prefs.stream_preset, prefs.stream_resolution, prefs.stream_fps, prefs.mute_stream_audio, prefs.stream_input_device.clone(), prefs.stream_input_name.clone()) != chosen {
+            (prefs.stream_preset, prefs.stream_resolution, prefs.stream_fps, prefs.mute_stream_audio, prefs.stream_input_device, prefs.stream_input_name) = chosen;
+            voice::set_stream_input_device(prefs.stream_input_device.clone());
             self.voice_ui.changed();
         }
         if get_nitro {
@@ -2289,19 +2487,23 @@ fn source_tile(ui: &mut Ui, t: &Theme, cell: Rect, thumb_height: f32, source: &v
             egui::Image::new((tex.id(), r.size())).rounding(Rounding::same(if fills { 8.0 } else { 0.0 })).paint_at(ui, r);
         }
         None => {
-            p.text(thumb.center(), Align2::CENTER_CENTER, SCREEN, icon_font(32.0), t.text_muted);
+            let glyph = if source.is_device { crate::camera::CAMERA } else { SCREEN };
+            p.text(thumb.center(), Align2::CENTER_CENTER, glyph, icon_font(32.0), t.text_muted);
         }
     }
     if hovered {
         p.rect_filled(thumb, 8.0, Color32::from_black_alpha(102));
-        let g = p.layout_no_wrap(crate::i18n::tr("Share Screen").into(), crate::style::medium(14.0), Color32::BLACK);
+        let label = if source.is_device { "Share Device" } else { "Share Screen" };
+        let g = p.layout_no_wrap(crate::i18n::tr(label).into(), crate::style::medium(14.0), Color32::BLACK);
         let button = Rect::from_center_size(thumb.center(), g.size() + vec2(48.0, 24.0));
         p.rect_filled(button, 8.0, Color32::WHITE);
         p.galley(button.center() - g.size() / 2.0, g, Color32::BLACK);
     }
     let y = thumb.bottom() + 18.0;
     let glyph = Rect::from_center_size(pos2(cell.left() + 8.0, y), vec2(16.0, 16.0));
-    if source.is_window {
+    if source.is_device {
+        p.text(glyph.center(), Align2::CENTER_CENTER, crate::camera::CAMERA, icon_font(16.0), t.interactive_normal);
+    } else if source.is_window {
         paint_window_icon(&p, glyph, t.interactive_normal, t.surface_high);
     } else {
         p.text(glyph.center(), Align2::CENTER_CENTER, SCREEN, icon_font(16.0), t.interactive_normal);

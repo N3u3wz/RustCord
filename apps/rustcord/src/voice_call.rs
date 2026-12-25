@@ -440,6 +440,11 @@ pub struct VoicePrefs {
     pub stream_fps: u32,
     /// Go Live's "Mute stream audio": share the picture without the computer's sound.
     pub mute_stream_audio: bool,
+    /// Audio input device for Go Live Devices streams (`voice::AudioDevice::id`);
+    /// `None` follows the system default input device.
+    pub stream_input_device: Option<String>,
+    /// Its name, shown while it's unplugged.
+    pub stream_input_name: Option<String>,
     /// Game Overlay (`overlay/`): Discord's in-game overlay, shown over
     /// games. On for new Windows installs, as in Discord's desktop app (off
     /// elsewhere, where it's new: Discord has none there); the switch of the
@@ -525,6 +530,8 @@ impl Default for VoicePrefs {
             stream_resolution: 720,
             stream_fps: 30,
             mute_stream_audio: false,
+            stream_input_device: None,
+            stream_input_name: None,
             game_overlay: cfg!(windows),
             overlay_only_in_games: true,
             overlay_only_speaking: false,
@@ -968,7 +975,7 @@ impl RustCord {
     /// you're connected (Windows only, where RustCord has a camera).
     pub fn start_dm_video_call(&mut self, channel: Id) {
         let already_in = self.voice.as_ref().is_some_and(|v| v.channel == channel);
-        self.start_dm_call(channel);
+        self.start_dm_call(channel, false);
         if self.demo {
             return;
         }
@@ -981,9 +988,9 @@ impl RustCord {
         }
     }
 
-    /// The DM header's call button: start the call (Discord rings the others once your
-    /// side is up), or join / show the one that's running.
-    pub fn start_dm_call(&mut self, channel: Id) {
+    /// The DM header's call button: start the call (ringing the others once your
+    /// side is up unless `silent` is true), or join / show the one that's running.
+    pub fn start_dm_call(&mut self, channel: Id, silent: bool) {
         if self.voice.as_ref().is_some_and(|v| v.channel == channel) {
             self.open_call_view();
             return;
@@ -998,9 +1005,12 @@ impl RustCord {
             self.join_voice(channel);
             return;
         }
-        // As Discord's client does: ask whether the DM can be rung, then join and ring.
-        log::info!("call: asking Discord whether {channel} can be rung");
-        self.call_check = Some(channel);
+        if silent {
+            self.ring_when_connected = None;
+        }
+        // As Discord's client does: ask whether the DM can be rung, then join (and ring unless silent).
+        log::info!("call: asking Discord whether {channel} can be rung (silent: {silent})");
+        self.call_check = Some((channel, silent));
         self.api("call-check", reqwest::Method::GET, format!("/channels/{channel}/call"), None);
     }
 
@@ -1109,14 +1119,16 @@ impl RustCord {
             }
         }
         if let Some(answer) = self.api_take("call-check") {
-            if let Some(channel) = self.call_check.take() {
+            if let Some((channel, silent)) = self.call_check.take() {
                 match answer {
                     Ok(v) => {
                         let ringable = v["ringable"].as_bool().unwrap_or(false);
-                        log::info!("call: {channel} ringable: {ringable}");
+                        log::info!("call: {channel} ringable: {ringable}, silent: {silent}");
                         self.join_voice(channel);
-                        if ringable {
+                        if ringable && !silent {
                             self.ring_when_connected = Some(channel);
+                        } else {
+                            self.ring_when_connected = None;
                         }
                     }
                     Err(e) => {
