@@ -510,6 +510,15 @@ enum ShareAudio {
     },
 }
 
+impl ShareAudio {
+    fn result(&mut self) -> Option<Result<(), &'static str>> {
+        match self {
+            Self::System(worker) => worker.result(),
+            Self::Device { .. } => None,
+        }
+    }
+}
+
 struct Session<'a> {
     shared: &'a Shared,
     send: &'a tokio::sync::mpsc::Sender<EncodedFrame>,
@@ -829,7 +838,7 @@ async fn capture_target(
             }
             // The audio is an extra, not the share itself: if its capture ends, the
             // video goes on.
-            if let Some(Some(ended)) = session.audio.as_mut().map(audio_linux::Worker::result) {
+            if let Some(Some(ended)) = session.audio.as_mut().map(ShareAudio::result) {
                 if let Err(error) = ended {
                     log::warn!("go live: shared audio stopped: {error}");
                 }
