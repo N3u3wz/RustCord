@@ -821,7 +821,7 @@ impl RustCord {
         let dm = self.store.channels.values().find(|c| c.kind == discord::model::channel_kind::DM && c.recipients.first().is_some_and(|u| u.id == user)).map(|c| c.id);
         match dm {
             Some(ch) if video => self.start_dm_video_call(ch),
-            Some(ch) => self.start_dm_call(ch),
+            Some(ch) => self.start_dm_call(ch, false),
             // No DM yet: open one, and the call starts once it's there.
             None => {
                 self.open_dm_with(user, String::new());

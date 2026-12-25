@@ -3389,7 +3389,7 @@ impl RustCord {
                     self.open_profile(user, None, at + vec2(196.0, 0.0));
                 }
             }
-            Some(3) => self.start_dm_call(id),
+            Some(3) => self.start_dm_call(id, false),
             // The full profile holds the note, as the member menu's Add Note.
             Some(9) => {
                 if let Some(user) = person {

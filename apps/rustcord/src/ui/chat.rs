@@ -1693,7 +1693,8 @@ impl RustCord {
         let mut show_setup: Option<bool> = None;
         let mut edit_group = false;
         let mut title_menu: Option<egui::Pos2> = None;
-        let (mut start_call, mut start_video, mut toggle_group_members, mut open_invite) = (false, false, false, false);
+        let mut start_call: Option<bool> = None;
+        let (mut start_video, mut toggle_group_members, mut open_invite) = (false, false, false);
         let mut open_threads: Option<Pos2> = None;
         let mut go_parent: Option<Id> = None;
         let mut jump_to_server = false;
@@ -1917,7 +1918,14 @@ impl RustCord {
                                 let filming = in_call && self.camera.on.is_some();
                                 start_video = header_icon(ui, &t, crate::camera::CAMERA, filming, crate::i18n::tr("Start Video Call")).clicked();
                             }
-                            start_call = header_icon(ui, &t, icon::PHONE_CALL, in_call, if in_call { crate::i18n::tr("Show Call") } else { crate::i18n::tr("Start Voice Call") }).clicked();
+                            let tip = if in_call {
+                                crate::i18n::tr("Show Call")
+                            } else {
+                                crate::i18n::tr("Start Call (Hold Shift to start silently without ringing)")
+                            };
+                            if header_icon(ui, &t, icon::PHONE_CALL, in_call, tip).clicked() {
+                                start_call = Some(ui.input(|i| i.modifiers.shift));
+                            }
                         }
                         // Discord's bell: mute the channel, or change its notifications
                         // (not in a server you only preview, where Discord has none).
@@ -1989,8 +1997,8 @@ impl RustCord {
             self.select_channel(Some(parent));
             return;
         }
-        if start_call {
-            self.start_dm_call(ch);
+        if let Some(silent) = start_call {
+            self.start_dm_call(ch, silent);
         }
         if let Some(at) = open_threads {
             if self.threads_popout.take().is_none() {
