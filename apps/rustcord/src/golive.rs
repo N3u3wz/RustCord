@@ -1998,51 +1998,47 @@ impl RustCord {
                     let (header, _) = ui.allocate_exact_size(vec2(width, 70.0), Sense::hover());
                     let p = ui.painter().clone();
                     let bar = Rect::from_min_size(header.min + vec2(24.0, 16.0), vec2(width - 48.0, 38.0));
-                    if LISTS_WINDOWS {
-                        p.rect_filled(bar, 12.0, t.bg_tertiary);
-                        let tabs = [
+                    p.rect_filled(bar, 12.0, t.bg_tertiary);
+                    let tabs: &[(ShareTab, &str)] = if LISTS_WINDOWS {
+                        &[
                             (ShareTab::Applications, "Applications"),
                             (ShareTab::Screens, "Entire Screen"),
                             (ShareTab::Devices, "Devices"),
-                        ];
-                        let tab_width = (bar.width() - 16.0) / tabs.len() as f32;
-                        for (i, (tab, label)) in tabs.into_iter().enumerate() {
-                            let r = Rect::from_min_size(bar.min + vec2(4.0 + i as f32 * (tab_width + 4.0), 4.0), vec2(tab_width, 30.0));
-                            let resp = ui.interact(r, egui::Id::new(("share_tab", i)), Sense::click());
-                            let on = pk.tab == tab;
-                            if on {
-                                p.rect_filled(r, 8.0, t.surface_high);
-                            } else if resp.hovered() {
-                                p.rect_filled(r, 8.0, overlay(0.12));
+                        ]
+                    } else {
+                        &[
+                            (ShareTab::Screens, "Entire Screen"),
+                            (ShareTab::Devices, "Devices"),
+                        ]
+                    };
+                    let tab_width = (bar.width() - 4.0 * (tabs.len() as f32 + 1.0)) / tabs.len() as f32;
+                    for (i, &(tab, label)) in tabs.iter().enumerate() {
+                        let r = Rect::from_min_size(bar.min + vec2(4.0 + i as f32 * (tab_width + 4.0), 4.0), vec2(tab_width, 30.0));
+                        let resp = ui.interact(r, egui::Id::new(("share_tab", i)), Sense::click());
+                        let on = pk.tab == tab;
+                        if on {
+                            p.rect_filled(r, 8.0, t.surface_high);
+                        } else if resp.hovered() {
+                            p.rect_filled(r, 8.0, overlay(0.12));
+                        }
+                        let fg = if on { t.header_primary } else { t.interactive_normal };
+                        let g = p.layout_no_wrap(crate::i18n::tr(label).into(), medium(14.0), fg);
+                        let left = r.center().x - (24.0 + g.size().x) / 2.0;
+                        let glyph = Rect::from_center_size(pos2(left + 8.0, r.center().y), vec2(16.0, 16.0));
+                        match tab {
+                            ShareTab::Applications => paint_window_icon(&p, glyph, fg, if on { t.surface_high } else { t.bg_tertiary }),
+                            ShareTab::Screens => {
+                                p.text(glyph.center(), Align2::CENTER_CENTER, SCREEN, icon_font(16.0), fg);
                             }
-                            let fg = if on { t.header_primary } else { t.interactive_normal };
-                            let g = p.layout_no_wrap(crate::i18n::tr(label).into(), medium(14.0), fg);
-                            let left = r.center().x - (24.0 + g.size().x) / 2.0;
-                            let glyph = Rect::from_center_size(pos2(left + 8.0, r.center().y), vec2(16.0, 16.0));
-                            match tab {
-                                ShareTab::Applications => paint_window_icon(&p, glyph, fg, if on { t.surface_high } else { t.bg_tertiary }),
-                                ShareTab::Screens => {
-                                    p.text(glyph.center(), Align2::CENTER_CENTER, SCREEN, icon_font(16.0), fg);
-                                }
-                                ShareTab::Devices => {
-                                    p.text(glyph.center(), Align2::CENTER_CENTER, crate::camera::CAMERA, icon_font(16.0), fg);
-                                }
-                            }
-                            p.galley(pos2(left + 24.0, r.center().y - g.size().y / 2.0), g, fg);
-                            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                pk.tab = tab;
-                                pk.audio_menu = None;
+                            ShareTab::Devices => {
+                                p.text(glyph.center(), Align2::CENTER_CENTER, crate::camera::CAMERA, icon_font(16.0), fg);
                             }
                         }
-                    } else {
-                        let mut job = egui::text::LayoutJob::simple_singleline(
-                            crate::i18n::tr("Your desktop asks which screen or window to share.").into(),
-                            medium(14.0),
-                            t.text_muted,
-                        );
-                        job.wrap = egui::text::TextWrapping::truncate_at_width(bar.width());
-                        let g = p.layout_job(job);
-                        p.galley(bar.center() - g.size() / 2.0, g, t.text_muted);
+                        p.galley(pos2(left + 24.0, r.center().y - g.size().y / 2.0), g, fg);
+                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                            pk.tab = tab;
+                            pk.audio_menu = None;
+                        }
                     }
                     // The sources: two to a row, 16 apart and at most 447 wide
                     // (Discord's grid), 24 between rows.
