@@ -41,6 +41,9 @@ mod capture;
 #[cfg(any(test, target_os = "windows", target_os = "macos"))]
 #[path = "screen/convert.rs"]
 mod convert;
+#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+#[path = "screen/device_audio.rs"]
+mod device_audio;
 #[cfg(target_os = "linux")]
 #[path = "screen/gstreamer_linux.rs"]
 mod gstreamer;
@@ -389,6 +392,35 @@ pub(crate) fn thumbnail(id: SourceId, max_width: usize) -> Option<(usize, usize,
     }
 }
 
+/// Chosen audio input device (`AudioDevice::id`) for Go Live Devices streams (`None`: default).
+static STREAM_INPUT_DEVICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub(crate) fn set_input_device(device: Option<String>) {
+    *STREAM_INPUT_DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = device;
+}
+
+pub(crate) fn chosen_input_device() -> Option<String> {
+    STREAM_INPUT_DEVICE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Target capture size for a camera/device source from the selected stream quality.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+pub(crate) fn camera_want(quality: crate::StreamQuality) -> (u32, u32) {
+    match quality.max_height {
+        0 => (MAX_SHARE_WIDTH, MAX_SHARE_HEIGHT),
+        height => {
+            let height = height.clamp(2, MAX_SHARE_HEIGHT);
+            let width = (u64::from(height) * 16 / 9).min(u64::from(MAX_SHARE_WIDTH)) as u32;
+            (width, height)
+        }
+    }
+}
+
 /// The source's current native size. A portal pick isn't made yet: its size is the largest
 /// share, which the quality narrows and the pick narrows again ([`Settings::fitted_to`]).
 pub(crate) fn source_size(id: SourceId) -> Result<(u32, u32), &'static str> {
@@ -401,6 +433,26 @@ pub(crate) fn source_size(id: SourceId) -> Result<(u32, u32), &'static str> {
         let _ = id;
         Err("Screen sharing is available on Windows and Linux only")
     }
+}
+
+/// The source's current native size for `quality`: cameras and capture devices are probed
+/// at the target resolution and frame rate; displays and windows use [`source_size`].
+pub(crate) fn source_size_for(
+    id: SourceId,
+    quality: crate::StreamQuality,
+) -> Result<(u32, u32), &'static str> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if let SourceId::Camera(device) = id {
+        if !crate::settings::cameras_enabled() {
+            return Err("Cameras on macOS are experimental and turned off");
+        }
+        #[cfg(target_os = "windows")]
+        return camera::size_for(device, camera_want(quality), quality.fps);
+        #[cfg(not(target_os = "windows"))]
+        return camera::size(device, camera_want(quality));
+    }
+    let _ = quality;
+    source_size(id)
 }
 
 /// A new source or quality for a running share (with the desktop's pick when the new source
@@ -430,6 +482,29 @@ impl Worker {
         preview_wanted: Arc<AtomicBool>,
         followed: Arc<AtomicU64>,
     ) -> Result<(Self, Video), &'static str> {
+        Self::start_inner(settings, pick, preview, preview_wanted, followed, false)
+    }
+
+    /// Like [`Self::start`], keeping an audio queue open even when starting on a
+    /// camera/device so a Go Live stream can send device audio or switch sources later.
+    pub fn start_stream(
+        settings: Settings,
+        pick: Option<Pick>,
+        preview: VideoSink,
+        preview_wanted: Arc<AtomicBool>,
+        followed: Arc<AtomicU64>,
+    ) -> Result<(Self, Video), &'static str> {
+        Self::start_inner(settings, pick, preview, preview_wanted, followed, true)
+    }
+
+    fn start_inner(
+        settings: Settings,
+        pick: Option<Pick>,
+        preview: VideoSink,
+        preview_wanted: Arc<AtomicBool>,
+        followed: Arc<AtomicU64>,
+        allow_audio: bool,
+    ) -> Result<(Self, Video), &'static str> {
         // macOS: cameras only (experimental), no screens.
         let supported = cfg!(any(target_os = "windows", target_os = "linux"))
             || (cfg!(target_os = "macos") && matches!(settings.source, SourceId::Camera(_)));
@@ -446,14 +521,16 @@ impl Worker {
         stats.set_size(settings.width as usize, settings.height as usize);
         // A few frames of slack absorbs send jitter without forcing keyframes on every hiccup.
         let (send, frames) = tokio::sync::mpsc::channel(3);
-        // A screen share can turn its system audio on later (`change`), so its queue is there
-        // from the start; a camera has none.
-        let (audio_send, audio) = if matches!(settings.source, SourceId::Camera(_)) {
-            (None, None)
-        } else {
-            let (send, receive) = tokio::sync::mpsc::channel(4);
-            (Some(send), Some(receive))
-        };
+        // A Go Live share keeps its audio queue open from the start (devices can carry
+        // microphone/virtual-cable audio and switch to a screen/window with system audio);
+        // a standalone camera preview has none.
+        let (audio_send, audio) =
+            if allow_audio || !matches!(settings.source, SourceId::Camera(_)) {
+                let (send, receive) = tokio::sync::mpsc::channel(4);
+                (Some(send), Some(receive))
+            } else {
+                (None, None)
+            };
         let (changes, changed) = std::sync::mpsc::channel();
         let shared = Shared {
             settings,
@@ -610,18 +687,42 @@ impl Capturing {
         let mut fullscreen = None;
         let source: Box<dyn std::any::Any> = match settings.source {
             SourceId::Camera(id) => {
-                let _ = audio;
-                Box::new(camera::Camera::start(
+                let outputs = camera::Outputs {
+                    frames: frames_send,
+                    recycle: recycled,
+                    stop: stopped.clone(),
+                    pending: pending.clone(),
+                    cancel: shared.stop.clone(),
+                };
+                #[cfg(target_os = "windows")]
+                let opened = camera::Camera::start_for(
                     id,
                     (settings.width, settings.height),
-                    camera::Outputs {
-                        frames: frames_send,
-                        recycle: recycled,
-                        stop: stopped.clone(),
-                        pending: pending.clone(),
-                        cancel: shared.stop.clone(),
-                    },
-                )?)
+                    settings.fps,
+                    outputs,
+                )?;
+                #[cfg(not(target_os = "windows"))]
+                let opened =
+                    camera::Camera::start(id, (settings.width, settings.height), outputs)?;
+                let mic = if settings.audio {
+                    audio.and_then(|send| {
+                        match device_audio::DeviceAudio::start(
+                            chosen_input_device(),
+                            send,
+                            shared.ready.clone(),
+                            shared.audio_epoch.clone(),
+                        ) {
+                            Ok(mic) => Some(mic),
+                            Err(error) => {
+                                log::warn!("Go Live: device audio could not start ({error})");
+                                None
+                            }
+                        }
+                    })
+                } else {
+                    None
+                };
+                Box::new((opened, mic))
             }
             #[cfg(target_os = "windows")]
             _ => {
@@ -2099,5 +2200,14 @@ mod tests {
                 .all(|source| matches!(source.id, SourceId::Window(_))),
             "monitors come first"
         );
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn camera_want_matches_stream_quality_heights() {
+        assert_eq!(camera_want(quality(720, 30)), (1280, 720));
+        assert_eq!(camera_want(quality(1080, 60)), (1920, 1080));
+        assert_eq!(camera_want(quality(1440, 60)), (2560, 1440));
+        assert_eq!(camera_want(quality(0, 30)), (MAX_SHARE_WIDTH, MAX_SHARE_HEIGHT));
     }
 }

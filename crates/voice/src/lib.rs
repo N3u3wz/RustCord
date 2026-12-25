@@ -737,13 +737,17 @@ impl fmt::Debug for StreamConfig {
     }
 }
 
-/// A monitor or window that can be shared.
+/// A monitor, window, or video input device (camera, capture card, virtual camera) that
+/// can be shared.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScreenSource {
-    /// Opaque: `display:<handle>`, `window:<handle>`, or on Linux `portal` and `x11-desktop`.
+    /// Opaque: `display:<handle>`, `window:<handle>`, `camera:<id>`, or on Linux `portal`
+    /// and `x11-desktop`.
     pub id: String,
     pub name: String,
     pub is_window: bool,
+    /// A camera, capture card, or virtual camera (e.g. OBS Virtual Camera).
+    pub is_device: bool,
     /// The desktop itself asks which screen or window to share (Linux's screen-sharing
     /// portal), so the picker can't show it: see [`ScreenSource::pick`].
     pub system_picker: bool,
@@ -788,22 +792,45 @@ impl ScreenSource {
     }
 }
 
-/// Monitors first, then windows (blocking, a few ms; call it off the UI thread). On Linux,
-/// the desktop's own picker (and on a native X11 session also its monitors). Windows and
-/// Linux only; elsewhere this returns an error.
+/// Monitors first, then windows, then video input devices (cameras, capture cards, and
+/// virtual cameras such as OBS Virtual Camera). Blocking; call it off the UI thread. On
+/// Linux, the desktop's own picker (and on a native X11 session also its monitors), plus
+/// connected cameras. Windows and Linux only; elsewhere this returns an error.
 pub fn screen_sources() -> Result<Vec<ScreenSource>, String> {
     let sources = screen::sources().map_err(String::from)?;
-    Ok(sources
+    let mut out: Vec<ScreenSource> = sources
         .into_iter()
         .map(|source| ScreenSource {
             id: source.id.encode(),
             name: source.name,
             is_window: matches!(source.id, screen::SourceId::Window(_)),
+            is_device: false,
             system_picker: source.id == screen::SourceId::Portal,
             game: false,
             picked: None,
         })
-        .collect())
+        .collect();
+    out.extend(cameras().into_iter().map(|device| ScreenSource {
+        id: device.id,
+        name: device.name,
+        is_window: false,
+        is_device: true,
+        system_picker: false,
+        game: false,
+        picked: None,
+    }));
+    Ok(out)
+}
+
+/// Choose the audio input device (`AudioDevice::id`) used when sharing a camera, capture
+/// card, or virtual camera (`None` uses the system default input device).
+pub fn set_stream_input_device(device: Option<String>) {
+    screen::set_input_device(device);
+}
+
+/// The audio input device currently chosen for Go Live Devices streams (`None`: default).
+pub fn stream_input_device() -> Option<String> {
+    screen::chosen_input_device()
 }
 
 /// The other applications playing sound now, by name, for choosing which of them a share's
@@ -832,6 +859,9 @@ pub fn stream_audio_choice() -> Option<Vec<String>> {
 /// minimized, protected or unsupported.
 pub fn screen_thumbnail(source: &ScreenSource, max_width: u32) -> Option<VideoFrame> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
+    if source.is_device {
+        return None;
+    }
     let id = screen::SourceId::parse(&source.id)?;
     let (width, height, rgba) = screen::thumbnail(id, max_width.max(1) as usize)?;
     Some(VideoFrame {
@@ -1011,15 +1041,19 @@ impl StreamInner {
         quality: StreamQuality,
         with_audio: bool,
     ) -> Result<(), &'static str> {
-        let id = screen::SourceId::parse(&source.id)
-            .filter(|id| !matches!(id, screen::SourceId::Camera(_)))
-            .ok_or("Unknown screen source")?;
+        let id = screen::SourceId::parse(&source.id).ok_or("Unknown screen source")?;
         if source.needs_pick() {
             return Err("Choose what to share again");
         }
-        let mut settings =
-            screen::Settings::new(id, screen::source_size(id)?, quality, with_audio)?;
-        settings.follow = source.game;
+        let is_camera = matches!(id, screen::SourceId::Camera(_));
+        let mut settings = screen::Settings::new(
+            id,
+            screen::source_size_for(id, quality)?,
+            quality,
+            with_audio,
+        )?;
+        settings.cursor = !is_camera;
+        settings.follow = source.game && matches!(id, screen::SourceId::Window(_));
         let outcome = self
             .worker
             .lock()
@@ -1177,12 +1211,20 @@ impl VoiceHandle {
             let work = async {
                 let url = transport::endpoint(&cfg.endpoint)?;
                 let id = screen::SourceId::parse(&source.id).ok_or("Unknown screen source")?;
-                // Source lookup and capture start enumerate windows: keep them off the runtime.
+                // Source lookup and capture start enumerate windows/devices: keep them off the runtime.
                 let (worker, video) = tokio::task::spawn_blocking(move || {
-                    let size = screen::source_size(id)?;
+                    let is_camera = matches!(id, screen::SourceId::Camera(_));
+                    let size = screen::source_size_for(id, quality)?;
                     let mut settings = screen::Settings::new(id, size, quality, with_audio)?;
-                    settings.follow = source.game;
-                    screen::Worker::start(settings, source.picked, preview, preview_wanted, followed)
+                    settings.cursor = !is_camera;
+                    settings.follow = source.game && matches!(id, screen::SourceId::Window(_));
+                    screen::Worker::start_stream(
+                        settings,
+                        source.picked,
+                        preview,
+                        preview_wanted,
+                        followed,
+                    )
                 })
                 .await
                 .map_err(|_| "Screen capture worker could not start")??;
@@ -1598,6 +1640,7 @@ mod tests {
             id: "display:1".into(),
             name: "Display".into(),
             is_window: false,
+            is_device: false,
             system_picker: false,
             game: false,
             picked: None,
@@ -1730,6 +1773,7 @@ mod tests {
             id: "display:1".into(),
             name: "Display".into(),
             is_window: false,
+            is_device: false,
             system_picker: false,
             game: false,
             picked: None,
@@ -1755,6 +1799,7 @@ mod tests {
             id: "window:1".into(),
             name: "gone".into(),
             is_window: true,
+            is_device: false,
             system_picker: false,
             game: false,
             picked: None,
@@ -1762,8 +1807,16 @@ mod tests {
         assert!(screen_thumbnail(&source, 160).is_none());
         let garbage = ScreenSource {
             id: "garbage".into(),
-            ..source
+            ..source.clone()
         };
         assert!(screen_thumbnail(&garbage, 160).is_none());
+        let device = ScreenSource {
+            id: "camera:1".into(),
+            name: "Virtual Camera".into(),
+            is_window: false,
+            is_device: true,
+            ..source
+        };
+        assert!(screen_thumbnail(&device, 160).is_none());
     }
 }
