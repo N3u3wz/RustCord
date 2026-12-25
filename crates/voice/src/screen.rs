@@ -41,7 +41,7 @@ mod capture;
 #[cfg(any(test, target_os = "windows", target_os = "macos"))]
 #[path = "screen/convert.rs"]
 mod convert;
-#[cfg(any(test, target_os = "windows", target_os = "macos"))]
+#[cfg(any(test, target_os = "windows", target_os = "macos", target_os = "linux"))]
 #[path = "screen/device_audio.rs"]
 mod device_audio;
 #[cfg(target_os = "linux")]
