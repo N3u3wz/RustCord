@@ -113,9 +113,14 @@ impl Drop for DeviceSound {
 
 fn open(id: u64, share: &Share, used: &crate::call_microphone::Input) -> Result<cpal::Stream, &'static str> {
     let host = cpal::default_host();
-    let input = input_of(&host, id).ok_or("the device has no sound input of its own")?;
+    let manual = crate::settings::wanted_stream_input();
+    let manual_device = manual.as_deref().and_then(|chosen| crate::audio::chosen_device(&host, chosen, true));
+    let manual_picked = manual_device.is_some();
+    let input = manual_device
+        .or_else(|| input_of(&host, id))
+        .ok_or("the device has no sound input of its own")?;
     used.uses(input.id().ok().map(|id| id.to_string()).as_deref());
-    if crate::call_microphone::is_shared() || is_call_microphone(&host, &input) {
+    if !manual_picked && (crate::call_microphone::is_shared() || is_call_microphone(&host, &input)) {
         // (A webcam's: your voice is in the call already, and would be heard twice.)
         return Err("its sound input is the microphone of the call");
     }

@@ -500,6 +500,12 @@ pub struct VoicePrefs {
     pub input_name: Option<String>,
     pub output_device: Option<String>,
     pub output_name: Option<String>,
+    /// Separate output device for watched Go Live streams (`None` = follow `output_device`).
+    pub stream_output_device: Option<String>,
+    pub stream_output_name: Option<String>,
+    /// Manual audio input override for shared capture/camera devices (`None` = auto-match).
+    pub stream_input_device: Option<String>,
+    pub stream_input_name: Option<String>,
     /// Microphone volume, 0–100 %.
     pub input_volume: f32,
     pub microphone_boost: f32,
@@ -704,6 +710,10 @@ impl Default for VoicePrefs {
             always_open: false,
             camera_device: None,
             camera_device_name: None,
+            stream_output_device: None,
+            stream_output_name: None,
+            stream_input_device: None,
+            stream_input_name: None,
             always_preview_video: false,
             mirror_camera: false,
             video_hardware_acceleration: true,
@@ -912,6 +922,8 @@ impl VoicePrefs {
         voice::AudioSettings {
             input_device: self.input_device.clone(),
             output_device: self.output_device.clone(),
+            stream_output_device: self.stream_output_device.clone(),
+            stream_input_device: self.stream_input_device.clone(),
             input_volume: self.input_volume / 100.0,
             microphone_boost: self.microphone_boost,
             output_volume: self.output_volume / 100.0,
@@ -1128,6 +1140,87 @@ impl VoiceUi {
     /// Pick a microphone / speaker (`None`: System Default); applied to a running call.
     pub fn choose_device(&mut self, input: bool, id: Option<String>, name: Option<String>) {
         let (slot, label) = if input { (&mut self.prefs.input_device, &mut self.prefs.input_name) } else { (&mut self.prefs.output_device, &mut self.prefs.output_name) };
+        if *slot == id {
+            return;
+        }
+        *slot = id;
+        if name.is_some() || slot.is_none() {
+            *label = name;
+        }
+        self.changed();
+    }
+
+    /// Display label for the stream audio input override (`None` = Automatic)
+    /// or separate watched-stream output device (`None` = Same as Voice Output).
+    pub fn stream_device_label(&self, input: bool) -> String {
+        let (id, name) = if input {
+            (&self.prefs.stream_input_device, &self.prefs.stream_input_name)
+        } else {
+            (&self.prefs.stream_output_device, &self.prefs.stream_output_name)
+        };
+        match id {
+            None => crate::i18n::tr(if input {
+                "Automatic (Match Capture Device)"
+            } else {
+                "Same as Voice Output"
+            })
+            .into(),
+            Some(id) => {
+                let list = self.devices.as_ref();
+                let devices = list.map(|d| if input { &d.inputs } else { &d.outputs });
+                match devices.and_then(|l| l.iter().find(|d| d.id == *id)) {
+                    Some(d) => d.name.clone(),
+                    None if list.is_some() => crate::i18n::trf(
+                        "{name} (disconnected)",
+                        &[("name", &name.as_deref().unwrap_or(crate::i18n::tr("Unknown device")))],
+                    ),
+                    None => name.clone().unwrap_or_else(|| crate::i18n::tr("Unknown device").into()),
+                }
+            }
+        }
+    }
+
+    /// Choices for stream audio input/output device pickers.
+    pub fn stream_device_choices(&self, input: bool) -> Vec<DeviceChoice> {
+        let current = if input {
+            &self.prefs.stream_input_device
+        } else {
+            &self.prefs.stream_output_device
+        };
+        let mut out = vec![DeviceChoice {
+            id: None,
+            name: None,
+            label: crate::i18n::tr(if input {
+                "Automatic (Match Capture Device)"
+            } else {
+                "Same as Voice Output"
+            })
+            .into(),
+            selected: current.is_none(),
+        }];
+        if let Some(d) = &self.devices {
+            for dev in if input { &d.inputs } else { &d.outputs } {
+                out.push(DeviceChoice {
+                    id: Some(dev.id.clone()),
+                    name: Some(dev.name.clone()),
+                    label: dev.name.clone(),
+                    selected: current.as_deref() == Some(dev.id.as_str()),
+                });
+            }
+        }
+        if let Some(id) = current.as_ref().filter(|id| !out.iter().any(|c| c.id.as_ref() == Some(*id))) {
+            out.push(DeviceChoice { id: Some(id.clone()), name: None, label: self.stream_device_label(input), selected: true });
+        }
+        out
+    }
+
+    /// Pick a stream audio input override or separate watched-stream output device.
+    pub fn choose_stream_device(&mut self, input: bool, id: Option<String>, name: Option<String>) {
+        let (slot, label) = if input {
+            (&mut self.prefs.stream_input_device, &mut self.prefs.stream_input_name)
+        } else {
+            (&mut self.prefs.stream_output_device, &mut self.prefs.stream_output_name)
+        };
         if *slot == id {
             return;
         }
