@@ -4771,6 +4771,10 @@ impl RustCord {
         }
         ui.add_space(12.0);
         self.speaking_ring_ui(ui, t);
+        if let Some(v) = toggle_row(ui, t, "Silent Calls by Default", "Start DM and group calls without ringing others. Hold Shift while clicking Call to ring.", self.voice_ui.prefs.silent_calls_default) {
+            self.voice_ui.prefs.silent_calls_default = v;
+            self.voice_ui.changed();
+        }
 
         section(ui, t, 1, "Camera");
         self.camera_settings(ui, t);

@@ -2168,7 +2168,7 @@ impl RustCord {
         let mut title_menu: Option<egui::Pos2> = None;
         let (mut start_call, mut start_video, mut toggle_group_members, mut open_invite) = (false, false, false, false);
         // Shift held on a call button: join without ringing anyone, as on Discord.
-        let ring = !ui.input(|i| i.modifiers.shift);
+        let ring = self.voice_ui.prefs.should_ring(ui.input(|i| i.modifiers.shift));
         let mut open_threads: Option<Pos2> = None;
         let mut go_parent: Option<Id> = None;
         let mut jump_to_server = false;
@@ -2393,17 +2393,27 @@ impl RustCord {
                                 header_icon_off(ui, &t, crate::camera::CAMERA, why);
                                 header_icon_off(ui, &t, icon::PHONE_CALL, why);
                             } else {
+                                let shift_hint = if self.voice_ui.prefs.silent_calls_default {
+                                    "Shift+Click to Ring"
+                                } else {
+                                    "Shift+Click for Silent Call"
+                                };
                                 if !cfg!(target_os = "macos") || self.prefs.experiments.macos_cameras {
                                     let filming = in_call && self.camera.on.is_some();
-                                    let tip = if running { crate::i18n::tr("Join Video Call") } else { crate::i18n::tr("Start Video Call") };
-                                    start_video = header_icon(ui, &t, crate::camera::CAMERA, filming, tip).clicked();
+                                    let tip = if running {
+                                        crate::i18n::tr("Join Video Call").to_string()
+                                    } else {
+                                        format!("{} ({})", crate::i18n::tr("Start Video Call"), crate::i18n::tr(shift_hint))
+                                    };
+                                    start_video = header_icon(ui, &t, crate::camera::CAMERA, filming, &tip).clicked();
                                 }
                                 let tip = match (in_call, running) {
-                                    (true, _) => crate::i18n::tr("Show Call"),
-                                    (_, true) => crate::i18n::tr("Join Voice Call"),
-                                    _ => crate::i18n::tr("Start Voice Call"),
+                                    (true, _) => crate::i18n::tr("Show Call").to_string(),
+                                    (_, true) => crate::i18n::tr("Join Voice Call").to_string(),
+                                    _ => format!("{} ({})", crate::i18n::tr("Start Voice Call"), crate::i18n::tr(shift_hint)),
                                 };
-                                start_call = header_icon(ui, &t, icon::PHONE_CALL, in_call, tip).clicked();
+                                let call_resp = header_icon(ui, &t, icon::PHONE_CALL, in_call, &tip);
+                                start_call = call_resp.clicked();
                             }
                         }
                         // Discord's bell: mute the channel, or change its notifications

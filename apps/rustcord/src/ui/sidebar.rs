@@ -22,6 +22,7 @@ const DM_LOOK: u16 = 19;
 const DM_MUTE_FOR: u16 = 20;
 const DM_CLEAR_LOG: u16 = 29;
 const DM_COPY_USER: u16 = 30;
+const DM_SILENT_CALL: u16 = 31;
 /// The DM menu's Favorites rows (after the mute lengths).
 const DM_FAV_ADD: u16 = 40;
 const DM_FAV_REMOVE: u16 = 41;
@@ -3632,7 +3633,11 @@ impl RustCord {
         if person.is_some() {
             rows.push(row(None, "Profile", false, true, 2));
         }
-        rows.push(row(None, "Call", false, true, 3));
+        let call_running = self.dm_call_running(id);
+        rows.push(row(None, if call_running { "Join Call" } else { "Call" }, false, true, 3));
+        if !call_running {
+            rows.push(row(None, "Start Silent Call", false, true, DM_SILENT_CALL));
+        }
         if person.is_some() {
             rows.push(row(None, "Add Note", false, true, 9));
             if self.rencord.enabled(rencord::plugins::fake_message::ID).is_some() {
@@ -3713,7 +3718,11 @@ impl RustCord {
                     self.open_profile(user, None, at + vec2(196.0, 0.0));
                 }
             }
-            Some(3) => self.start_dm_call(id, true),
+            Some(3) => {
+                let ring = self.voice_ui.prefs.should_ring(ctx.input(|i| i.modifiers.shift));
+                self.start_dm_call(id, ring);
+            }
+            Some(DM_SILENT_CALL) => self.start_dm_call(id, false),
             // (A person's goes with them: their mentions in servers too.)
             Some(DM_SOUND) => self.open_sound_dialog(person.map_or(super::notify_sounds::SoundFor::Channel(id), |u| super::notify_sounds::SoundFor::User(u.id))),
             Some(DM_LOOK) => {

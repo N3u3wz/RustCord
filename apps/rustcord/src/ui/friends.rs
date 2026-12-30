@@ -174,8 +174,8 @@ fn round_button(ui: &mut Ui, t: &Theme, center: egui::Pos2, id: egui::Id, glyph:
 enum FriendAct {
     Profile,
     Message,
-    /// Start a call in your DM with them: with the camera on, or voice only.
-    Call(bool),
+    /// Start a call in your DM with them: (with camera, ring others).
+    Call(bool, bool),
     AddNote,
     FakeMessage,
     Nickname,
@@ -812,7 +812,10 @@ impl RustCord {
                 }
             }
             FriendAct::Message => self.open_dm_with(user, String::new()),
-            FriendAct::Call(video) => self.call_friend(user, video),
+            FriendAct::Call(video, ring) => {
+                let ring = ring && self.voice_ui.prefs.should_ring(ctx.input(|i| i.modifiers.shift));
+                self.call_friend(user, video, ring);
+            }
             // The full profile holds the note, as the other user menus' Add Note.
             FriendAct::AddNote => {
                 if let Some(u) = person {
@@ -860,14 +863,20 @@ impl RustCord {
         use super::guild_menu::{item, Row};
         let red = |label: &str, act| Row::Item { glyph: None, label: label.into(), sub: None, act, danger: true, enabled: true };
         if !full {
-            return vec![item(None, "Start Video Call", FriendAct::Call(true)), item(None, "Start Voice Call", FriendAct::Call(false)), red("Remove Friend", FriendAct::Remove)];
+            return vec![
+                item(None, "Start Video Call", FriendAct::Call(true, true)),
+                item(None, "Start Voice Call", FriendAct::Call(false, true)),
+                item(None, "Start Silent Call", FriendAct::Call(false, false)),
+                red("Remove Friend", FriendAct::Remove),
+            ];
         }
         let rel = self.store.relationships.get(&user);
         let (friend, blocked, ignored) = (rel.is_some_and(|r| r.kind == 1), rel.is_some_and(|r| r.kind == 2), rel.is_some_and(|r| r.user_ignored));
         let mut rows = vec![
             item(None, "Profile", FriendAct::Profile),
             item(None, "Message", FriendAct::Message),
-            item(None, "Start a Call", FriendAct::Call(false)),
+            item(None, "Start a Call", FriendAct::Call(false, true)),
+            item(None, "Start Silent Call", FriendAct::Call(false, false)),
             Row::Item { glyph: None, label: "Add Note".into(), sub: Some("Only visible to you".into()), act: FriendAct::AddNote, danger: false, enabled: true },
         ];
         if self.rencord.enabled(rencord::plugins::fake_message::ID).is_some() {
@@ -911,15 +920,15 @@ impl RustCord {
     }
 
     /// The friend menus' calls, in your DM with them as Discord's.
-    fn call_friend(&mut self, user: Id, video: bool) {
+    fn call_friend(&mut self, user: Id, video: bool, ring: bool) {
         let dm = self.store.channels.private().find(|c| c.kind == discord::model::channel_kind::DM && c.recipients.first().is_some_and(|u| u.id == user)).map(|c| c.id);
         match dm {
-            Some(ch) if video => self.start_dm_video_call(ch, true),
-            Some(ch) => self.start_dm_call(ch, true),
+            Some(ch) if video => self.start_dm_video_call(ch, ring),
+            Some(ch) => self.start_dm_call(ch, ring),
             // No DM yet: open one, and the call starts once it's there.
             None => {
                 self.open_dm_with(user, String::new());
-                self.pending_dm_call = Some((user, video));
+                self.pending_dm_call = Some((user, video, ring));
             }
         }
     }
