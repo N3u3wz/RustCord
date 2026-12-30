@@ -56,6 +56,15 @@ struct Paragraph {
 
     /// In case of an empty paragraph ("\n"), use this as height.
     pub empty_paragraph_height: f32,
+
+    /// RustCord: resolved UAX #9 paragraph base level (0 = LTR, 1 = RTL).
+    pub base_level: u8,
+
+    /// RustCord: glyph index ranges occupied by multi-codepoint emoji or
+    /// `format.picture` sequences so BiDi analysis treats each picture as a
+    /// single neutral object (`U+FFFC`) instead of letting ZWJ/flags/names
+    /// leak bidi classes.
+    pub picture_ranges: Vec<std::ops::Range<usize>>,
 }
 
 impl Paragraph {
@@ -65,6 +74,8 @@ impl Paragraph {
             section_index_at_start,
             glyphs: vec![],
             empty_paragraph_height: 0.0,
+            base_level: 0,
+            picture_ranges: vec![],
         }
     }
 }
@@ -104,17 +115,19 @@ pub fn layout(fonts: &mut FontsImpl, job: Arc<LayoutJob>) -> Galley {
     let point_scale = PointScale::new(fonts.pixels_per_point());
 
     let mut elided = false;
-    let mut rows = rows_from_paragraphs(paragraphs, &job, &mut elided);
+    let mut row_levels = Vec::new();
+    let mut rows = rows_from_paragraphs(paragraphs, &job, &mut elided, &mut row_levels);
     if elided {
         if let Some(last_row) = rows.last_mut() {
-            replace_last_glyph_with_overflow_character(fonts, &job, last_row);
+            let level = row_levels.last().copied().unwrap_or(0);
+            replace_last_glyph_with_overflow_character(fonts, &job, last_row, level);
             if let Some(last) = last_row.glyphs.last() {
                 last_row.rect.max.x = last.max_x();
             }
         }
     }
-    for row in &mut rows {
-        reorder_bidi_row(point_scale, row);
+    for (row, &level) in rows.iter_mut().zip(&row_levels) {
+        reorder_bidi_row(point_scale, row, level);
     }
 
     let justify = job.justify && job.wrap.max_width.is_finite();
@@ -188,7 +201,14 @@ fn layout_section(
         }
         // RustCord: one picture for the whole section (see `TextFormat::picture`).
         if 0.0 < format.picture {
-            let advance_width = if chr_index == 0 { format.picture } else { 0.0 };
+            let advance_width = if chr_index == 0 {
+                let gstart = paragraph.glyphs.len();
+                let len = section_text.chars().count();
+                paragraph.picture_ranges.push(gstart..gstart + len);
+                format.picture
+            } else {
+                0.0
+            };
             push_gap(font, paragraph, section_index, chr, advance_width, line_height, pixels_per_point);
             continue;
         }
@@ -209,7 +229,10 @@ fn layout_section(
                 emoji_rest -= 1;
                 0.0
             } else {
-                emoji_rest = crate::emoji::emoji_len(&emoji_chars, chr_index).unwrap_or(1) - 1;
+                let len = crate::emoji::emoji_len(&emoji_chars, chr_index).unwrap_or(1);
+                let gstart = paragraph.glyphs.len();
+                paragraph.picture_ranges.push(gstart..gstart + len);
+                emoji_rest = len - 1;
                 crate::emoji::advance(format.font_id.size)
             };
             push_gap(font, paragraph, section_index, chr, advance_width, line_height, pixels_per_point);
@@ -503,9 +526,41 @@ fn resolve_bidi_levels(fonts: &mut FontsImpl, job: &LayoutJob, paragraph: &mut P
     if !paragraph.glyphs.iter().any(|g| turns_right_to_left(g.chr)) {
         return;
     }
-    let text: String = paragraph.glyphs.iter().map(|g| g.chr).collect();
-    let info = unicode_bidi::BidiInfo::new(&text, Some(unicode_bidi::Level::ltr()));
-    for (glyph, (byte, _)) in paragraph.glyphs.iter_mut().zip(text.char_indices()) {
+    // Collapse each emoji or `format.picture` sequence into a single U+FFFC
+    // so ZWJ, flags, variation selectors, and `<:name:id>` never leak bidi
+    // classes into the surrounding text.
+    let mut text = String::with_capacity(paragraph.glyphs.len() * 2);
+    let mut glyph_byte: Vec<usize> = Vec::with_capacity(paragraph.glyphs.len());
+    let mut next_pic = 0usize;
+    let mut i = 0usize;
+    while i < paragraph.glyphs.len() {
+        while next_pic < paragraph.picture_ranges.len() && paragraph.picture_ranges[next_pic].end <= i {
+            next_pic += 1;
+        }
+        if let Some(range) = paragraph.picture_ranges.get(next_pic) {
+            if range.start == i {
+                let byte = text.len();
+                text.push('\u{FFFC}');
+                let end = range.end.min(paragraph.glyphs.len());
+                glyph_byte.extend(std::iter::repeat_n(byte, end - i));
+                i = end;
+                next_pic += 1;
+                continue;
+            }
+        }
+        let c = paragraph.glyphs[i].chr;
+        glyph_byte.push(text.len());
+        text.push(c);
+        i += 1;
+    }
+    let default_level = if job.auto_direction {
+        None
+    } else {
+        Some(unicode_bidi::Level::ltr())
+    };
+    let info = unicode_bidi::BidiInfo::new(&text, default_level);
+    paragraph.base_level = info.paragraphs.first().map_or(0, |p| p.level.number());
+    for (glyph, byte) in paragraph.glyphs.iter_mut().zip(glyph_byte) {
         glyph.bidi_level = info.levels[byte].number();
         let Some(mirrored) = mirror(glyph.chr).filter(|_| glyph.is_rtl()) else { continue };
         let Some(section) = job.sections.get(glyph.section_index as usize) else { continue };
@@ -548,6 +603,26 @@ pub fn bidi_levels(text: &str) -> Option<Vec<u8>> {
     Some(text.char_indices().map(|(byte, _)| info.levels[byte].number()).collect())
 }
 
+/// RustCord: like [`bidi_levels`], resolving each paragraph's base direction
+/// from its first strong character (UAX #9 P2/P3, like HTML `dir="auto"`).
+pub fn bidi_levels_auto(text: &str) -> Option<Vec<u8>> {
+    if !has_right_to_left(text) {
+        return None;
+    }
+    let info = unicode_bidi::BidiInfo::new(text, None);
+    Some(text.char_indices().map(|(byte, _)| info.levels[byte].number()).collect())
+}
+
+/// RustCord: the paragraph base direction level of `text` (0 = LTR, 1 = RTL)
+/// using UAX #9 P2/P3.
+pub fn paragraph_level(text: &str) -> u8 {
+    if !has_right_to_left(text) {
+        return 0;
+    }
+    let info = unicode_bidi::BidiInfo::new(text, None);
+    info.paragraphs.first().map_or(0, |p| p.level.number())
+}
+
 /// RustCord: the order to draw runs at `levels` in, left to right (rule L2
 /// of the bidirectional algorithm).
 pub fn visual_order(levels: &[u8]) -> Vec<usize> {
@@ -581,13 +656,13 @@ fn mirror(c: char) -> Option<char> {
 /// stretch keeps its spacing (kerning) and moves by whole pixels; other
 /// glyphs go one after another, shaped clusters to the nearest third of a
 /// pixel so joined letters meet.
-fn reorder_bidi_row(point_scale: PointScale, row: &mut Row) {
+fn reorder_bidi_row(point_scale: PointScale, row: &mut Row, para_level: u8) {
     if !row.glyphs.iter().any(Glyph::is_rtl) {
         return;
     }
     // L1: whitespace that ends the row takes the paragraph's level.
     for glyph in row.glyphs.iter_mut().rev().take_while(|g| g.chr.is_whitespace()) {
-        glyph.bidi_level = 0;
+        glyph.bidi_level = para_level;
     }
     let levels: Vec<unicode_bidi::Level> = row
         .glyphs
@@ -629,12 +704,14 @@ fn rows_from_paragraphs(
     paragraphs: Vec<Paragraph>,
     job: &LayoutJob,
     elided: &mut bool,
+    row_levels: &mut Vec<u8>,
 ) -> Vec<Row> {
     let num_paragraphs = paragraphs.len();
 
     let mut rows = vec![];
 
     for (i, paragraph) in paragraphs.into_iter().enumerate() {
+        let base_level = paragraph.base_level;
         if job.wrap.max_rows <= rows.len() {
             *elided = true;
             break;
@@ -643,6 +720,7 @@ fn rows_from_paragraphs(
         let is_last_paragraph = (i + 1) == num_paragraphs;
 
         if paragraph.glyphs.is_empty() {
+            row_levels.push(base_level);
             rows.push(Row {
                 section_index_at_start: paragraph.section_index_at_start,
                 glyphs: vec![],
@@ -658,6 +736,7 @@ fn rows_from_paragraphs(
             if paragraph_max_x <= job.effective_wrap_width() {
                 // Early-out optimization: the whole paragraph fits on one row.
                 let paragraph_min_x = paragraph.glyphs[0].pos.x;
+                row_levels.push(base_level);
                 rows.push(Row {
                     section_index_at_start: paragraph.section_index_at_start,
                     glyphs: paragraph.glyphs,
@@ -667,6 +746,7 @@ fn rows_from_paragraphs(
                 });
             } else {
                 line_break(&paragraph, job, &mut rows, elided);
+                row_levels.resize(rows.len(), base_level);
                 rows.last_mut().unwrap().ends_with_newline = !is_last_paragraph;
             }
         }
@@ -785,6 +865,7 @@ fn replace_last_glyph_with_overflow_character(
     fonts: &mut FontsImpl,
     job: &LayoutJob,
     row: &mut Row,
+    para_level: u8,
 ) {
     fn row_width(row: &Row) -> f32 {
         if let (Some(first), Some(last)) = (row.glyphs.first(), row.glyphs.last()) {
@@ -837,7 +918,7 @@ fn replace_last_glyph_with_overflow_character(
             font_ascent: font.ascent(),
             uv_rect: replacement_glyph_info.uv_rect,
             section_index,
-            bidi_level: 0,
+            bidi_level: para_level,
             unsnapped: false,
         });
     } else {
@@ -861,7 +942,7 @@ fn replace_last_glyph_with_overflow_character(
             font_ascent: font.ascent(),
             uv_rect: replacement_glyph_info.uv_rect,
             section_index,
-            bidi_level: 0,
+            bidi_level: para_level,
             unsnapped: false,
         });
     }

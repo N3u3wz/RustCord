@@ -81,6 +81,11 @@ pub struct LayoutJob {
     /// Rounding to the closest ui point (not pixel!) allows the rest of the
     /// layout code to run on perfect integers, avoiding rounding errors.
     pub round_output_size_to_nearest_ui_point: bool,
+
+    /// RustCord: resolve each paragraph's base direction from its first strong
+    /// character (UAX #9 rules P2/P3, like HTML `dir="auto"`), instead of
+    /// forcing left-to-right.
+    pub auto_direction: bool,
 }
 
 impl Default for LayoutJob {
@@ -95,6 +100,7 @@ impl Default for LayoutJob {
             halign: Align::LEFT,
             justify: false,
             round_output_size_to_nearest_ui_point: true,
+            auto_direction: false,
         }
     }
 }
@@ -201,6 +207,7 @@ impl std::hash::Hash for LayoutJob {
             halign,
             justify,
             round_output_size_to_nearest_ui_point,
+            auto_direction,
         } = self;
 
         text.hash(state);
@@ -211,6 +218,7 @@ impl std::hash::Hash for LayoutJob {
         halign.hash(state);
         justify.hash(state);
         round_output_size_to_nearest_ui_point.hash(state);
+        auto_direction.hash(state);
     }
 }
 

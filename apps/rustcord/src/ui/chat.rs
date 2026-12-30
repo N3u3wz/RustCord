@@ -545,6 +545,26 @@ fn composer_emoji_spans(text: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
+/// Whether any inline span on a line contains right-to-left text.
+fn inlines_have_rtl(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|item| match item {
+        Inline::Text(s, _) | Inline::Link { text: s, .. } => egui::epaint::text::has_right_to_left(s),
+        Inline::Covered(_, inner) => inlines_have_rtl(std::slice::from_ref(inner)),
+        _ => false,
+    })
+}
+
+/// Which side of the line a paragraph starts from (mirrors quotes for RTL).
+fn block_is_rtl(block: &Block) -> bool {
+    match block {
+        Block::Line { inlines, .. } => inlines.iter().find_map(|item| match item {
+            Inline::Text(s, _) | Inline::Link { text: s, .. } if s.chars().any(char::is_alphabetic) => Some(egui::epaint::text::paragraph_level(s) == 1),
+            _ => None,
+        }).unwrap_or(false),
+        Block::Code { .. } => false,
+    }
+}
+
 /// The selection on the message box's right-to-left rows. egui highlights a
 /// row's selection from the first selected character's x to the last one's,
 /// which is backwards (so nothing) where the row runs right to left; this
@@ -566,15 +586,33 @@ fn paint_rtl_selection(ui: &Ui, slot: egui::layers::ShapeIdx, out: &egui::text_e
         if !whole_row && first < row_end && last > row_start && row.glyphs.iter().any(|g| g.is_rtl()) {
             let a = first.saturating_sub(row_start);
             let b = (last - row_start).min(row.glyphs.len());
-            if a < b && row.x_offset(a) >= row.x_offset(b) {
-                let (x0, x1) = row.glyphs[a..b].iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(x0, x1), g| (x0.min(g.pos.x), x1.max(g.pos.x + g.advance_width)));
-                let rect = Rect::from_min_max(
-                    pos2(out.galley_pos.x + x0, out.galley_pos.y + row.rect.min.y),
-                    pos2(out.galley_pos.x + x1, out.galley_pos.y + row.rect.max.y),
-                )
-                .intersect(clip);
-                if rect.is_positive() {
-                    shapes.push(Shape::rect_filled(rect, 0.0, fill));
+            if a < b {
+                // Collect selected glyphs as (min_x, max_x) sorted visually and
+                // merge contiguous/adjacent glyphs so mixed-direction ranges
+                // highlight accurately instead of covering unselected text.
+                let mut spans: Vec<(f32, f32)> = row.glyphs[a..b]
+                    .iter()
+                    .filter(|g| g.advance_width > 0.0)
+                    .map(|g| (g.pos.x, g.pos.x + g.advance_width))
+                    .collect();
+                spans.sort_by(|u, v| u.0.total_cmp(&v.0));
+                let mut merged: Vec<(f32, f32)> = Vec::new();
+                for (x0, x1) in spans {
+                    if let Some(prev) = merged.last_mut().filter(|p| x0 <= p.1 + 1.5) {
+                        prev.1 = prev.1.max(x1);
+                    } else {
+                        merged.push((x0, x1));
+                    }
+                }
+                for (x0, x1) in merged {
+                    let rect = Rect::from_min_max(
+                        pos2(out.galley_pos.x + x0, out.galley_pos.y + row.rect.min.y),
+                        pos2(out.galley_pos.x + x1, out.galley_pos.y + row.rect.max.y),
+                    )
+                    .intersect(clip);
+                    if rect.is_positive() {
+                        shapes.push(Shape::rect_filled(rect, 0.0, fill));
+                    }
                 }
             }
         }
@@ -872,6 +910,7 @@ fn subtext_only_at_line_starts_outside_code() {
 fn composer_layout(ui: &Ui, t: &crate::style::Theme, text: &str, picked: &[crate::features::PickedMention], font: FontId, color: Color32, wrap: f32) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap;
+    job.auto_direction = true;
     let normal = egui::TextFormat::simple(font.clone(), color);
     let row_h = ui.fonts(|f| f.row_height(&font));
     let picture = egui::TextFormat { line_height: Some(row_h), picture: COMPOSER_EMOJI, ..egui::TextFormat::simple(font.clone(), Color32::TRANSPARENT) };
@@ -986,24 +1025,32 @@ fn paint_misspellings(ui: &Ui, out: &egui::text_edit::TextEditOutput, text: &str
     let red = Color32::from_rgb(240, 71, 71);
     for r in ranges {
         let (a, b) = (text[..r.start].chars().count(), text[..r.end].chars().count());
-        let start = out.galley.pos_from_ccursor(egui::text::CCursor::new(a));
-        // (Stay on the word's row when it ends exactly at a wrap.)
-        let end = out.galley.pos_from_cursor(&out.galley.from_ccursor(egui::text::CCursor { index: b, prefer_next_row: false }));
-        if (start.top() - end.top()).abs() > 1.0 || end.left() <= start.left() {
-            continue;
-        }
-        let y = out.galley_pos.y + start.bottom() - 2.0;
-        let (x0, x1) = (out.galley_pos.x + start.left(), out.galley_pos.x + end.left());
-        let mut points = Vec::new();
-        let mut x = x0;
-        let mut up = false;
-        while x <= x1 {
-            points.push(pos2(x, y + if up { -1.0 } else { 1.0 }));
-            up = !up;
-            x += 2.0;
-        }
-        if points.len() > 1 {
-            painter.add(egui::Shape::line(points, Stroke::new(1.0_f32, red)));
+        let mut row_start = 0usize;
+        for row in &out.galley.rows {
+            let row_end = row_start + row.glyphs.len();
+            if a < row_end && b > row_start {
+                let lo = a.saturating_sub(row_start);
+                let hi = (b - row_start).min(row.glyphs.len());
+                let (min_x, max_x) = row.glyphs[lo..hi].iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(x0, x1), g| {
+                    if g.advance_width > 0.0 { (x0.min(g.pos.x), x1.max(g.pos.x + g.advance_width)) } else { (x0, x1) }
+                });
+                if max_x > min_x {
+                    let y = out.galley_pos.y + row.rect.bottom() - 2.0;
+                    let (x0, x1) = (out.galley_pos.x + min_x, out.galley_pos.x + max_x);
+                    let mut points = Vec::new();
+                    let mut x = x0;
+                    let mut up = false;
+                    while x <= x1 {
+                        points.push(pos2(x, y + if up { -1.0 } else { 1.0 }));
+                        up = !up;
+                        x += 2.0;
+                    }
+                    if points.len() > 1 {
+                        painter.add(egui::Shape::line(points, Stroke::new(1.0_f32, red)));
+                    }
+                }
+            }
+            row_start = row_end + usize::from(row.ends_with_newline);
         }
     }
 }
@@ -6141,6 +6188,7 @@ impl RustCord {
                         ui.fonts(|f| f.layout_job(job))
                     };
                     let pills = ui.painter().add(Shape::Noop);
+                    let rtl_selection = ui.painter().add(Shape::Noop);
                     let mut out = TextEdit::multiline(&mut es.text)
                         .id(id)
                         .frame(false)
@@ -6150,6 +6198,7 @@ impl RustCord {
                         .layouter(&mut layouter)
                         .show(ui);
                     paint_composer_pills(ui, t, pills, &out, &es.text, picked);
+                    paint_rtl_selection(ui, rtl_selection, &out);
                     keep_caret_off_atoms(ui, id, &mut out, &es.text, picked, caret_before.map(|r| r.primary.index));
                     paint_composer_emoji(ui, &out, &es.text, &|_| egui::Vec2::ZERO);
                     super::format_bar::floating(ui, &out, id, &mut es.text, usize::MAX);
@@ -6753,17 +6802,30 @@ impl RustCord {
                 Block::Line { kind, inlines, .. } => (inlines.is_empty(), *kind == LineKind::Normal),
                 Block::Code { .. } => (false, false),
             };
+            let rtl_quote = block_is_rtl(block);
             let content = |ui: &mut Ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let (bar, _) = ui.allocate_exact_size(vec2(4.0, line), Sense::hover());
-                ui.add_space(12.0);
-                let mut draw = |ui: &mut Ui| self.render_block(t, ui, m, block, block_index, render_key, quote_first, base, emoji_size, lh, quote_color, forced, actions);
-                if text && !blank {
-                    draw(ui);
-                } else if !blank {
-                    ui.vertical(draw);
+                if rtl_quote {
+                    let mut draw = |ui: &mut Ui| self.render_block(t, ui, m, block, block_index, render_key, quote_first, base, emoji_size, lh, quote_color, forced, actions);
+                    if text && !blank {
+                        draw(ui);
+                    } else if !blank {
+                        ui.vertical(draw);
+                    }
+                    ui.add_space(12.0);
+                    let (bar, _) = ui.allocate_exact_size(vec2(4.0, line), Sense::hover());
+                    bar
+                } else {
+                    let (bar, _) = ui.allocate_exact_size(vec2(4.0, line), Sense::hover());
+                    ui.add_space(12.0);
+                    let mut draw = |ui: &mut Ui| self.render_block(t, ui, m, block, block_index, render_key, quote_first, base, emoji_size, lh, quote_color, forced, actions);
+                    if text && !blank {
+                        draw(ui);
+                    } else if !blank {
+                        ui.vertical(draw);
+                    }
+                    bar
                 }
-                bar
             };
             let row = if text { ui.horizontal(content) } else { ui.horizontal_top(content) };
             let bar = Rect::from_min_max(row.inner.min, pos2(row.inner.right(), row.response.rect.bottom()));
@@ -7028,6 +7090,14 @@ impl RustCord {
         heading: bool,
         actions: &mut Vec<UiAction>,
     ) {
+        // When a line contains any RTL script (Arabic, Hebrew, etc.), lay out
+        // the entire line as a single UAX #9 `dir="auto"` LayoutJob so emojis,
+        // symbols, links, mentions, and styled spans stay in proper visual
+        // order and Arabic letters keep joining across formatting changes.
+        if inlines_have_rtl(inlines) {
+            self.inline_row_bidi(t, ui, m, block_index, render_key, inlines, size, emoji_size, lh, color, forced, heading, actions);
+            return;
+        }
         let row = ui.horizontal_wrapped(|ui| {
             // Lines 22 px apart at Discord's 16 px (its 1.375 line height).
             ui.spacing_mut().item_spacing = vec2(0.0, if lh.is_some() { 0.0 } else if size >= text_px() { 3.0 } else { 2.0 });
@@ -7311,6 +7381,412 @@ impl RustCord {
         // More than one row: the text wrapped (an embed then takes its full width).
         if row.response.rect.height() > lh.unwrap_or(size * 1.375) * 1.5 {
             self.markup_wrapped.set(true);
+        }
+    }
+
+    /// Unified single-`LayoutJob` renderer for lines containing RTL text:
+    /// preserves Arabic letter joining across style changes and reorders
+    /// Arabic, Latin, punctuation, emojis, links, code spans, and mention
+    /// chips together via UAX #9 (`auto_direction = true`).
+    #[allow(clippy::too_many_arguments)]
+    fn inline_row_bidi(
+        &self,
+        t: &crate::style::Theme,
+        ui: &mut Ui,
+        m: &Message,
+        block_index: usize,
+        render_key: u64,
+        inlines: &[Inline],
+        size: f32,
+        emoji_size: f32,
+        lh: Option<f32>,
+        color: Color32,
+        forced: bool,
+        heading: bool,
+        actions: &mut Vec<UiAction>,
+    ) {
+        enum BidiAtom<'a> {
+            Code { start: usize, end: usize },
+            Spoiler { start: usize, end: usize, idx: usize, hidden: bool },
+            Link { start: usize, end: usize, url: &'a str },
+            Emoji { at: usize, url: String, tip: String, clicked: super::emoji_popout::Clicked, spoiler: Option<(usize, bool)> },
+            Chip { at: usize, width: f32, inline: &'a Inline, spoiler: Option<(usize, bool)> },
+        }
+
+        let line = egui::Id::new((render_key, block_index)).value();
+        let row_id = egui::Id::new(("message_bidi_row", render_key, block_index));
+        let wrap_w = ui.available_width().max(1.0);
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = wrap_w;
+        job.auto_direction = true;
+
+        let line_h = lh.or_else(|| Some(if size >= text_px() { (size * 1.375).round() } else { ui.fonts(|f| f.row_height(&FontId::proportional(size))) }));
+        let emoji_h = line_h.map(|h| h.max(emoji_size)).unwrap_or(emoji_size);
+        let mut atoms: Vec<BidiAtom<'_>> = Vec::new();
+        let mut char_pos = 0usize;
+        let underline_links = super::UNDERLINE_LINKS.load(std::sync::atomic::Ordering::Relaxed);
+
+        for inline in inlines {
+            let mut covered_spoiler: Option<(usize, bool)> = None;
+            let item = match inline {
+                Inline::Covered(k, inner) => {
+                    let hidden = !self.spoiler_shown((m.id, *k));
+                    covered_spoiler = Some((*k, hidden));
+                    &**inner
+                }
+                other => other,
+            };
+            match item {
+                Inline::Covered(..) => {}
+                Inline::Text(text, st) => {
+                    let shown: std::borrow::Cow<'_, str> = if text.contains(['\u{FE0E}', '\u{FE0F}']) {
+                        text.replace(['\u{FE0E}', '\u{FE0F}'], "").into()
+                    } else {
+                        text.as_str().into()
+                    };
+                    let len = shown.chars().count();
+                    let strong = st.bold || heading;
+                    let hidden = st.spoiler.is_some_and(|k| !self.spoiler_shown((m.id, k)));
+                    let fg = if hidden {
+                        Color32::TRANSPARENT
+                    } else if strong && !forced {
+                        t.header_primary
+                    } else {
+                        color
+                    };
+                    let (font_id, is_code) = if st.code && st.spoiler.is_none() {
+                        (FontId::monospace((size * 0.85).round()), true)
+                    } else {
+                        let family = if strong && !st.italic && self.markup_semibold.get() {
+                            egui::FontFamily::Name(crate::style::BOLD.into())
+                        } else {
+                            crate::style::markup_family(strong, st.italic)
+                        };
+                        (FontId::new(size, family), false)
+                    };
+                    let fmt = egui::TextFormat {
+                        font_id,
+                        color: fg,
+                        line_height: line_h,
+                        underline: if st.underline && !hidden { Stroke::new(1.0, fg) } else { Stroke::NONE },
+                        strikethrough: if st.strike && !hidden { Stroke::new(1.0, fg) } else { Stroke::NONE },
+                        ..Default::default()
+                    };
+                    job.append(&shown, 0.0, fmt);
+                    if is_code && len > 0 {
+                        atoms.push(BidiAtom::Code { start: char_pos, end: char_pos + len });
+                    }
+                    if let Some(k) = st.spoiler.filter(|_| len > 0) {
+                        atoms.push(BidiAtom::Spoiler { start: char_pos, end: char_pos + len, idx: k, hidden });
+                    }
+                    char_pos += len;
+                }
+                Inline::Link { text, url, style } => {
+                    let len = text.chars().count();
+                    let hidden = style.spoiler.is_some_and(|k| !self.spoiler_shown((m.id, k)));
+                    let fg = if hidden { Color32::TRANSPARENT } else { t.text_link };
+                    let fmt = egui::TextFormat {
+                        font_id: FontId::new(size, crate::style::markup_family(style.bold, style.italic)),
+                        color: fg,
+                        line_height: line_h,
+                        underline: if !hidden && (style.underline || underline_links) { Stroke::new(1.0, fg) } else { Stroke::NONE },
+                        ..Default::default()
+                    };
+                    job.append(text, 0.0, fmt);
+                    if let Some(k) = style.spoiler.filter(|_| len > 0) {
+                        atoms.push(BidiAtom::Spoiler { start: char_pos, end: char_pos + len, idx: k, hidden });
+                    }
+                    if !hidden && len > 0 {
+                        atoms.push(BidiAtom::Link { start: char_pos, end: char_pos + len, url });
+                    }
+                    char_pos += len;
+                }
+                Inline::Emoji { name, id: emoji, animated } => {
+                    let fmt = egui::TextFormat {
+                        font_id: FontId::proportional(size),
+                        color: Color32::TRANSPARENT,
+                        line_height: Some(emoji_h),
+                        picture: emoji_size,
+                        ..Default::default()
+                    };
+                    job.append("\u{FFFC}", 0.0, fmt);
+                    let fake = self.fake_nitro_text.borrow().as_ref().is_some_and(|f| f.faked.contains(emoji));
+                    let tip = if fake { format!(":{name}:\n{}", crate::i18n::tr(super::fake_nitro::EMOJI_NOTICE)) } else { format!(":{name}:") };
+                    atoms.push(BidiAtom::Emoji {
+                        at: char_pos,
+                        url: super::emoji_img(*emoji, *animated, 96),
+                        tip,
+                        clicked: super::emoji_popout::Clicked::Custom { id: *emoji, name: name.clone(), animated: *animated },
+                        spoiler: covered_spoiler,
+                    });
+                    char_pos += 1;
+                }
+                Inline::Unicode { seq, style } => {
+                    let sp = style.spoiler.map(|k| (k, !self.spoiler_shown((m.id, k)))).or(covered_spoiler);
+                    let fmt = egui::TextFormat {
+                        font_id: FontId::proportional(size),
+                        color: Color32::TRANSPARENT,
+                        line_height: Some(emoji_h),
+                        picture: emoji_size,
+                        ..Default::default()
+                    };
+                    job.append("\u{FFFC}", 0.0, fmt);
+                    atoms.push(BidiAtom::Emoji {
+                        at: char_pos,
+                        url: twemoji_url(seq),
+                        tip: String::new(),
+                        clicked: super::emoji_popout::Clicked::Unicode(seq.clone()),
+                        spoiler: sp,
+                    });
+                    char_pos += 1;
+                }
+                other => {
+                    let w = self.inline_width(ui, m, other, size, emoji_size, heading).max(1.0);
+                    let fmt = egui::TextFormat {
+                        font_id: FontId::proportional(size),
+                        color: Color32::TRANSPARENT,
+                        line_height: line_h,
+                        picture: w,
+                        ..Default::default()
+                    };
+                    job.append("\u{FFFC}", 0.0, fmt);
+                    atoms.push(BidiAtom::Chip { at: char_pos, width: w, inline: other, spoiler: covered_spoiler });
+                    char_pos += 1;
+                }
+            }
+        }
+
+        let galley = ui.fonts(|f| f.layout_job(job));
+        if galley.rows.len() > 1 {
+            self.markup_wrapped.set(true);
+        }
+        let bg_slot = ui.painter().add(Shape::Noop);
+        let (origin_rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+        let origin = origin_rect.min;
+
+        let span_rects = |start: usize, end: usize| -> Vec<Rect> {
+            let mut out = Vec::new();
+            let mut rs = 0usize;
+            for row in &galley.rows {
+                let re = rs + row.glyphs.len();
+                if start < re && end > rs {
+                    let lo = start.saturating_sub(rs);
+                    let hi = (end - rs).min(row.glyphs.len());
+                    let mut segs: Vec<(f32, f32)> = row.glyphs[lo..hi]
+                        .iter()
+                        .filter(|g| g.advance_width > 0.0)
+                        .map(|g| (g.pos.x, g.pos.x + g.advance_width))
+                        .collect();
+                    segs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    for (x0, x1) in segs {
+                        if let Some(last) = out.last_mut().filter(|r: &&mut Rect| (r.top() - (origin.y + row.rect.min.y)).abs() < 1.0 && x0 <= r.right() - origin.x + 1.5) {
+                            last.max.x = last.max.x.max(origin.x + x1);
+                        } else {
+                            out.push(Rect::from_min_max(pos2(origin.x + x0, origin.y + row.rect.min.y), pos2(origin.x + x1, origin.y + row.rect.max.y)));
+                        }
+                    }
+                }
+                rs = re + usize::from(row.ends_with_newline);
+            }
+            out
+        };
+
+        let glyph_rect = |at: usize| -> Option<Rect> {
+            let mut rs = 0usize;
+            for row in &galley.rows {
+                let re = rs + row.glyphs.len();
+                if at >= rs && at < re {
+                    let g = &row.glyphs[at - rs];
+                    return Some(Rect::from_min_max(pos2(origin.x + g.pos.x, origin.y + row.rect.min.y), pos2(origin.x + g.pos.x + g.advance_width, origin.y + row.rect.max.y)));
+                }
+                rs = re + usize::from(row.ends_with_newline);
+            }
+            None
+        };
+
+        // Paint code pills and revealed spoiler tints behind text.
+        let mut bg_shapes = Vec::new();
+        let (sp_hidden, sp_hover, sp_shown) = spoiler_colors(t);
+        for atom in &atoms {
+            match atom {
+                BidiAtom::Code { start, end } => {
+                    for r in span_rects(*start, *end) {
+                        let r = r.expand2(vec2(2.0, 0.0));
+                        bg_shapes.push(Shape::rect_filled(r, 4.0, code_fill()));
+                        bg_shapes.push(Shape::rect_stroke(r, 4.0, Stroke::new(1.0_f32, crate::style::overlay(0.2))));
+                    }
+                }
+                BidiAtom::Spoiler { start, end, hidden: false, .. } => {
+                    for r in span_rects(*start, *end) {
+                        bg_shapes.push(Shape::rect_filled(r.expand2(vec2(0.0, 1.0)), 4.0, sp_shown));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !bg_shapes.is_empty() {
+            ui.painter().set(bg_slot, Shape::Vec(bg_shapes));
+        }
+
+        // Register text for selection & copying, then paint galley.
+        super::selection::drawn_text(ui, origin, &galley, false, row_id, m.id.0, line);
+        ui.painter().galley(origin, galley.clone(), color);
+
+        // Paint inline emojis, chips, links, and hidden spoiler covers at their
+        // resolved visual glyph rects.
+        for (idx, atom) in atoms.iter().enumerate() {
+            match atom {
+                BidiAtom::Code { .. } => {}
+                BidiAtom::Spoiler { start, end, idx: k, hidden: true } => {
+                    for (ri, r) in span_rects(*start, *end).into_iter().enumerate() {
+                        let resp = ui.interact(r, row_id.with(("sp", idx, ri)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                        ui.painter().rect_filled(r.expand2(vec2(0.0, 1.0)), 4.0, if resp.hovered() { sp_hover } else { sp_hidden });
+                        if resp.clicked() {
+                            actions.push(UiAction::Reveal(m.id, *k));
+                        }
+                    }
+                }
+                BidiAtom::Spoiler { .. } => {}
+                BidiAtom::Link { start, end, url } => {
+                    for (ri, r) in span_rects(*start, *end).into_iter().enumerate() {
+                        let resp = ui.interact(r, row_id.with(("lnk", idx, ri)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(*url);
+                        if resp.hovered() {
+                            ui.painter().line_segment([pos2(r.left(), r.bottom() - 1.0), pos2(r.right(), r.bottom() - 1.0)], Stroke::new(1.0_f32, t.text_link));
+                        }
+                        super::note_link(ui, &resp, url);
+                        if super::leaving::link_clicked(&resp, url) {
+                            super::leaving::open_message_link(ui.ctx(), url, Some(m.id).filter(|id| id.0 != 0));
+                        }
+                    }
+                }
+                BidiAtom::Emoji { at, url, tip, clicked, spoiler } => {
+                    let Some(r) = glyph_rect(*at) else { continue };
+                    let er = Rect::from_center_size(r.center(), vec2(emoji_size, emoji_size));
+                    if let Some((k, true)) = spoiler {
+                        let resp = ui.interact(er, row_id.with(("em_sp", idx)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                        ui.painter().rect_filled(er, 4.0, if resp.hovered() { sp_hover } else { sp_hidden });
+                        if resp.clicked() {
+                            actions.push(UiAction::Reveal(m.id, *k));
+                        }
+                    } else {
+                        if spoiler.is_some() {
+                            ui.painter().rect_filled(er, 4.0, sp_shown);
+                        }
+                        let mut resp = ui.interact(er, row_id.with(("em", idx)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                        if !tip.is_empty() {
+                            resp = resp.on_hover_text(tip);
+                        }
+                        if let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::new(url.clone()).load_for_size(ui.ctx(), er.size()) {
+                            ui.painter().image(texture.id, super::contained(er, texture.size), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                        }
+                        self.emoji_clickable(&resp, clicked.clone(), m.id, actions);
+                    }
+                }
+                BidiAtom::Chip { at, width, inline, spoiler } => {
+                    let Some(r) = glyph_rect(*at) else { continue };
+                    let cr = Rect::from_center_size(r.center(), vec2(*width, r.height()));
+                    if let Some((k, true)) = spoiler {
+                        let resp = ui.interact(cr, row_id.with(("ch_sp", idx)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                        ui.painter().rect_filled(cr, 4.0, if resp.hovered() { sp_hover } else { sp_hidden });
+                        if resp.clicked() {
+                            actions.push(UiAction::Reveal(m.id, *k));
+                        }
+                        continue;
+                    }
+                    if spoiler.is_some() {
+                        ui.painter().rect_filled(cr, 4.0, sp_shown);
+                    }
+                    ui.allocate_ui_at_rect(cr, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            match *inline {
+                                Inline::User(user_id) => {
+                                    let name = format!("@{}", self.user_name(m, *user_id));
+                                    let chip = mention_chip(ui, t, name, size, self.role_color_in(self.guild_of(m), *user_id, "chatMentions"));
+                                    let user = m.mentions.iter().find(|u| u.id == *user_id).or_else(|| self.store.users.get(user_id));
+                                    if let (true, Some(user)) = (chip.clicked(), user) {
+                                        actions.push(UiAction::OpenProfile { user: Box::new(user.clone()), guild: self.guild_of(m), pos: chip.rect.right_top() + vec2(8.0, 0.0) });
+                                    }
+                                }
+                                Inline::Channel(channel) => {
+                                    let known = self.store.channels.get(channel);
+                                    let glyph = known.map_or(icon::HASH, |c| super::channel_icon(c.kind));
+                                    let chip = mention_chip_with(ui, t, Some(glyph), self.store.channel_name(*channel), size, None, known.is_some());
+                                    if chip.clicked() {
+                                        actions.push(UiAction::SelectChannel(*channel));
+                                    }
+                                }
+                                Inline::Role(role) => {
+                                    let guild = self.guild_of(m);
+                                    let known = self.store.role_name(guild, *role);
+                                    let clickable = known.is_some();
+                                    let name = known.unwrap_or_else(|| "deleted-role".into());
+                                    let rc = self.store.role_color(guild, &[*role]).filter(|c| *c != 0).map(|c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
+                                    let gradient = self.store.role_gradient(guild, &[*role]).and_then(|c| super::role_style::RoleGradient::new(c, t.light));
+                                    let r = role_chip(ui, t, None, format!("@{name}"), size, rc, gradient, clickable);
+                                    if let Some(guild) = guild.filter(|_| clickable && r.clicked()) {
+                                        actions.push(UiAction::OpenRole { guild, role: Some(*role), anchor: r.rect });
+                                    }
+                                }
+                                Inline::Game(game) => {
+                                    let (name, icon) = self.game_named(m, *game);
+                                    game_chip(ui, t, &name, icon, size);
+                                }
+                                Inline::Everyone(word) => {
+                                    let guild = self.guild_of(m).filter(|_| *word == "@everyone");
+                                    let r = mention_chip_with(ui, t, None, word.to_string(), size, None, guild.is_some());
+                                    if let Some(guild) = guild.filter(|_| r.clicked()) {
+                                        actions.push(UiAction::OpenRole { guild, role: None, anchor: r.rect });
+                                    }
+                                }
+                                Inline::Command(name) => {
+                                    if mention_chip(ui, t, format!("/{name}"), size, None).clicked() {
+                                        actions.push(UiAction::UseCommand(name.clone()));
+                                    }
+                                }
+                                Inline::Nav(label) => {
+                                    let target = self.guild_of(m).and_then(|g| super::onboarding::mention(&self.store, g, label).map(|p| (g, p)));
+                                    if mention_chip_with(ui, t, None, crate::i18n::tr(label).to_string(), size, None, target.is_some()).clicked() {
+                                        if let Some((g, page)) = target {
+                                            actions.push(UiAction::GuildPage(g, page));
+                                        }
+                                    }
+                                }
+                                Inline::ChannelLink { guild, channel, message, url } => match self.link_pieces(m, *guild, *channel, *message) {
+                                    Some(pieces) => {
+                                        let r = link_chip(ui, t, &pieces, size).on_hover_text(url);
+                                        if r.clicked() {
+                                            super::leaving::open_message_link(ui.ctx(), url, Some(m.id).filter(|id| id.0 != 0));
+                                        }
+                                    }
+                                    None => {
+                                        let r = ui.link(RichText::new(url).size(size).color(t.text_link).line_height(lh)).on_hover_text(url);
+                                        if super::leaving::link_clicked(&r, url) {
+                                            super::leaving::open_message_link(ui.ctx(), url, Some(m.id).filter(|id| id.0 != 0));
+                                        }
+                                    }
+                                },
+                                Inline::Timestamp { unix, style } => {
+                                    let tg = ui.painter().layout_no_wrap(format_unix(*unix, *style).to_string(), FontId::proportional(size), color);
+                                    let (tr, resp) = ui.allocate_exact_size(vec2(tg.size().x + 4.0, tg.size().y), Sense::hover());
+                                    ui.painter().rect_filled(tr, 3.0, crate::style::rgba(151, 151, 159, 31));
+                                    ui.painter().galley(pos2(tr.left() + 2.0, tr.top()), tg, color);
+                                    if crate::dates::local(*unix).is_some() {
+                                        resp.on_hover_ui(|ui| {
+                                            ui.label(&*crate::dates::cached(*unix, Shown::Format(Format::FullDateTime)));
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        });
+                    });
+                }
+            }
+        }
+        if self.edited_suffix.take() {
+            ui.add_space(2.0);
+            self.edited_label(ui, m);
         }
     }
 
