@@ -906,12 +906,17 @@ impl RustCord {
             && !ctx.memory(|m| m.any_popup_open())
             && !other_dialog_up(ctx);
         let mut close_combos = false;
+        let mut cycle_tab: Option<isize> = None;
         let mut actions = Vec::new();
         ctx.input_mut(|i| {
             i.events.retain(|e| {
                 let egui::Event::Key { key, pressed, repeat, modifiers, .. } = e else {
                     return true;
                 };
+                if signed_in && !combos && !self.chat_tabs.is_empty() && *pressed && *key == Key::Tab && modifiers.command && !modifiers.alt {
+                    cycle_tab = Some(if modifiers.shift { -1 } else { 1 });
+                    return false;
+                }
                 if combos && (*key == Key::Escape || (ARROW_KEYS.contains(key) && modifiers.is_none())) {
                     close_combos |= *pressed && *key == Key::Escape;
                     return false;
@@ -941,6 +946,9 @@ impl RustCord {
         }
         if close_combos {
             self.shortcuts_open = false;
+        }
+        if let Some(delta) = cycle_tab {
+            self.cycle_chat_tab(delta);
         }
         for act in actions {
             self.run_action(ctx, act);
