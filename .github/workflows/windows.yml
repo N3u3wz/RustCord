@@ -164,12 +164,11 @@ jobs:
           'Removed again'
 
       - uses: actions/upload-artifact@v7
-        if: matrix.arch == 'arm64'
         with:
-          name: rustcord-windows-arm64
+          name: rustcord-windows-${{ matrix.arch }}
           path: |
-            dist/*-arm64.exe
-            dist/*-arm64.exe.sha256
+            dist/*.exe
+            dist/*.exe.sha256
           if-no-files-found: error
 
   test:
