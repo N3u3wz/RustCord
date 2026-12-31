@@ -963,6 +963,8 @@ mod tests {
             can_go_live: true,
             status: "Voice Connected".into(),
             connected: true,
+            stream_viewers: vec![],
+            stream_watching: false,
         };
         let line = |id: u64, author: &str, text: &str, grouped: bool| Line { id: Id(id << 22), author: author.into(), avatar: None, time: "14:05".into(), text: text.into(), grouped };
         let chat = Chat {
@@ -1000,6 +1002,7 @@ mod tests {
             chat_solid: 0.6,
             browse: None,
             notices,
+            show_stream_viewers: true,
         }
     }
 

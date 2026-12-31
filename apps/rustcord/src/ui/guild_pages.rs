@@ -2003,18 +2003,26 @@ impl RustCord {
                                     ui.add_space(4.0);
                                     ui.label(RichText::new(format!("Rejection reason: {reason}")).size(12.0).color(t.danger));
                                 }
-                                if let Some((rid, ref mut reason)) = rejecting {
-                                    if rid == app.id {
+                                if let Some((rid, reason)) = rejecting.as_mut() {
+                                    if *rid == app.id {
                                         ui.add_space(8.0);
+                                        let mut confirm = false;
+                                        let mut cancel = false;
                                         ui.horizontal(|ui| {
                                             ui.add(TextEdit::singleline(reason).hint_text(crate::i18n::tr("Optional rejection reason…")).desired_width(240.0));
                                             if ui.button(RichText::new(crate::i18n::tr("Confirm Reject")).color(t.danger)).clicked() {
-                                                reject = Some((rid, reason.clone()));
+                                                confirm = true;
                                             }
                                             if ui.button(crate::i18n::tr("Cancel")).clicked() {
-                                                rejecting = None;
+                                                cancel = true;
                                             }
                                         });
+                                        if confirm {
+                                            reject = Some((*rid, reason.clone()));
+                                        }
+                                        if cancel {
+                                            rejecting = None;
+                                        }
                                     }
                                 }
                             });
@@ -2068,7 +2076,7 @@ impl RustCord {
         }
         self.members_poll(ui.ctx());
         self.applicants_poll();
-        let can_manage_applicants = self.store.has_perm(gid, KICK_MEMBERS) || self.store.has_perm(gid, MANAGE_GUILD);
+        let can_manage_applicants = self.store.has_perm(gid, KICK_MEMBERS) || self.store.has_perm(gid, permissions::MANAGE_GUILD);
         let pending_count = self.store.pending_applicant_count(gid);
         page_header(ui, &t, "gp_members_header", "Members", Some(icon::PEOPLE), |_| {});
         if can_manage_applicants {

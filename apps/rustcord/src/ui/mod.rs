@@ -378,9 +378,9 @@ impl RustCord {
                     let room = (x - left - 8.0).max(0.0);
                     let count = self.chat_tabs.len();
                     let tab_w = ((room - 4.0 * count.saturating_sub(1) as f32) / count as f32).clamp(56.0, 156.0);
-                    let mut switch_tab: Option<Id> = None;
-                    let mut close_tab: Option<Id> = None;
-                    let mut close_others: Option<Id> = None;
+                    let mut switch_tab: Option<discord::Id> = None;
+                    let mut close_tab: Option<discord::Id> = None;
+                    let mut close_others: Option<discord::Id> = None;
                     let mut close_all = false;
                     let mut swap_tabs: Option<(usize, usize)> = None;
                     let drag_id = egui::Id::new("chat_tab_drag");

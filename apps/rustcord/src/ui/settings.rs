@@ -4582,7 +4582,7 @@ impl RustCord {
         let col = if two { (ui.available_width() - gap) / 2.0 } else { ui.available_width() };
         let mut picked: Option<(bool, Option<String>, Option<String>)> = None;
 
-        let draw_picker = |ui: &mut Ui, input: bool| {
+        let mut draw_picker = |ui: &mut Ui, input: bool| {
             ui.vertical(|ui| {
                 ui.set_width(col);
                 field_label(ui, t, if input { "Stream Audio Input" } else { "Stream Output Device" });

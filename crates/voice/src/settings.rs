@@ -792,6 +792,8 @@ mod tests {
             automatic_sensitivity: true,
             open_mic: true,
             stream_attenuation: 7.0,
+            stream_input_device: None,
+            stream_output_device: None,
         });
         let now = audio_settings();
         assert!((now.microphone_boost - 24.0).abs() < 0.001);
