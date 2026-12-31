@@ -396,10 +396,23 @@ impl RustCord {
                         tx += w + 4.0;
                         let active = self.current_channel == Some(tab.channel);
                         let unread = self.store.is_unread(tab.channel);
-                        let ch_info = self.store.channels.get(&tab.channel);
-                        let is_dm = ch_info.is_some_and(|c| c.guild_id.is_none());
-                        let label = ch_info.map(crate::store::Store::channel_label).unwrap_or_else(|| self.store.channel_name(tab.channel));
-                        let glyph = if is_dm { "@" } else { "#" };
+                        let mentions = self.store.mentions(tab.channel);
+                        let (label, avatar_url, glyph, is_dm) = match self.store.channels.get(&tab.channel) {
+                            Some(c) => {
+                                let label = crate::store::Store::channel_label(c);
+                                if c.guild_id.is_none() {
+                                    let url = if c.kind == channel_kind::GROUP_DM {
+                                        Some(group_dm_icon(ui.ctx(), c, 32))
+                                    } else {
+                                        c.recipients.first().map(|u| u.avatar_or_default(32))
+                                    };
+                                    (label, url, icon::HASH, true)
+                                } else {
+                                    (label, None, channel_icon(c.kind), false)
+                                }
+                            }
+                            None => (self.store.channel_name(tab.channel), None, icon::HASH, false),
+                        };
                         let resp = ui.interact(r, egui::Id::new(("chat_tab", tab.channel.0)), Sense::click_and_drag())
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(&label);
@@ -428,13 +441,34 @@ impl RustCord {
                         }
                         let show_close = active || resp.hovered();
                         let close_w = if show_close { 18.0 } else { 0.0 };
-                        let fg = if active || unread { t.header_primary } else { t.interactive_normal };
-                        let prefix = if unread && !active { format!("• {glyph} ") } else { format!("{glyph} ") };
-                        let text_room = (r.width() - 12.0 - close_w).max(16.0);
-                        let mut job = egui::text::LayoutJob::simple_singleline(format!("{prefix}{label}"), crate::style::medium(12.5), fg);
+                        let fg = if active || unread || mentions > 0 { t.header_primary } else { t.interactive_normal };
+                        let icon_rect = Rect::from_center_size(pos2(r.left() + 14.0, r.center().y), vec2(16.0, 16.0));
+                        if is_dm {
+                            paint_avatar(ui, icon_rect, avatar_url, &label);
+                        } else {
+                            paint_icon(ui.painter(), icon_rect.shrink(0.5), glyph, fg);
+                        }
+                        let badge = if mentions > 0 {
+                            let text = if mentions > 99 { "99+".to_string() } else { mentions.to_string() };
+                            Some(ui.painter().layout_no_wrap(text, bold_font(10.0), Color32::WHITE))
+                        } else {
+                            None
+                        };
+                        let badge_w = badge.as_ref().map_or(if unread && !active { 10.0 } else { 0.0 }, |g| g.size().x + 14.0);
+                        let text_left = r.left() + 26.0;
+                        let text_room = (r.right() - 6.0 - close_w - badge_w - text_left).max(8.0);
+                        let mut job = egui::text::LayoutJob::simple_singleline(label, crate::style::medium(12.5), fg);
                         job.wrap = egui::text::TextWrapping::truncate_at_width(text_room);
                         let g = ui.painter().layout_job(job);
-                        ui.painter().galley(pos2(r.left() + 6.0, r.center().y - g.size().y / 2.0), g, fg);
+                        ui.painter().galley(pos2(text_left, r.center().y - g.size().y / 2.0), g, fg);
+                        let badge_right = r.right() - 6.0 - close_w;
+                        if let Some(g) = badge {
+                            let pill = Rect::from_min_size(pos2(badge_right - g.size().x - 10.0, r.center().y - 8.0), vec2(g.size().x + 10.0, 16.0));
+                            ui.painter().rect_filled(pill, 8.0, Color32::from_rgb(0xda, 0x37, 0x3c));
+                            ui.painter().galley(pos2(pill.left() + 5.0, pill.center().y - g.size().y / 2.0), g, Color32::WHITE);
+                        } else if unread && !active {
+                            ui.painter().circle_filled(pos2(badge_right - 3.0, r.center().y), 3.0, fg);
+                        }
 
                         let mut close_clicked = false;
                         if show_close {
@@ -444,7 +478,7 @@ impl RustCord {
                             if cresp.hovered() {
                                 ui.painter().rect_filled(cr, 3.0, t.bg_selected);
                             }
-                            ui.painter().text(cr.center(), Align2::CENTER_CENTER, "×", FontId::proportional(13.0), if cresp.hovered() { t.header_primary } else { t.text_muted });
+                            ui.painter().text(cr.center(), Align2::CENTER_CENTER, icon::X_SMALL, icon_font(10.0), if cresp.hovered() { t.header_primary } else { t.text_muted });
                             if cresp.clicked() {
                                 close_clicked = true;
                                 close_tab = Some(tab.channel);
@@ -851,6 +885,7 @@ impl RustCord {
         self.soundboard_ui(ctx);
         self.pins_popout(ctx);
         self.result_menu_ui(ctx);
+        self.call_header_menu_ui(ctx);
         self.stranger_confirm_ui(ctx);
         self.call_refused_ui(ctx);
         self.message_too_long_ui(ctx);

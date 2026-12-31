@@ -976,6 +976,11 @@ pub struct VoiceUi {
     pub mic_test: Option<voice::MicTest>,
     /// The mic test meter as drawn (dBFS; falls back smoothly).
     pub meter: f32,
+    /// Capture cards and cameras for the Streaming Devices tab, listed in
+    /// the background (nothing is opened, so no camera light comes on).
+    pub share_devices: Option<Vec<voice::ScreenSource>>,
+    share_listed_at: Option<Instant>,
+    share_listing: Option<std::sync::mpsc::Receiver<Vec<voice::ScreenSource>>>,
     /// The Noise Suppression popover's mic test deafened you in the call
     /// (as Discord's does); stopping it undeafens you.
     pub test_deafened: bool,
@@ -996,7 +1001,21 @@ impl VoiceUi {
     /// Saved preferences, applied to the voice engine at once.
     pub fn load() -> Self {
         let prefs = Self::path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let ui = Self { prefs, devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None };
+        let ui = Self {
+            prefs,
+            devices: None,
+            listed_at: None,
+            listing: None,
+            mic_test: None,
+            meter: -100.0,
+            share_devices: None,
+            share_listed_at: None,
+            share_listing: None,
+            test_deafened: false,
+            menu: None,
+            menu_drawn: 0,
+            hide_own_video_alert: None,
+        };
         ui.apply();
         ui
     }
@@ -1076,6 +1095,36 @@ impl VoiceUi {
         });
         if spawned.is_ok() {
             self.listing = Some(rx);
+        }
+    }
+
+    /// Keep the capture card / camera list fresh for Streaming Devices.
+    /// `refresh` forces a new listing even if one was made recently.
+    pub fn want_share_devices(&mut self, ctx: &egui::Context, refresh: bool) {
+        if let Some(rx) = &self.share_listing {
+            match rx.try_recv() {
+                Ok(list) => {
+                    self.share_devices = Some(list);
+                    self.share_listing = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.share_listing = None,
+            }
+        }
+        if !refresh && self.share_listed_at.is_some_and(|at| at.elapsed() < Duration::from_secs(15)) {
+            return;
+        }
+        self.share_listed_at = Some(Instant::now());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new().name("rustcord-share-devices".into()).spawn(move || {
+            let _ = tx.send(voice::share_devices());
+            ctx.request_repaint();
+        });
+        if spawned.is_ok() {
+            self.share_listing = Some(rx);
+        } else {
+            self.share_devices = Some(Vec::new());
         }
     }
 
@@ -2773,7 +2822,21 @@ mod tests {
     use super::*;
 
     fn voice_ui() -> VoiceUi {
-        VoiceUi { prefs: VoicePrefs::default(), devices: None, listed_at: None, listing: None, mic_test: None, meter: -100.0, test_deafened: false, menu: None, menu_drawn: 0, hide_own_video_alert: None }
+        VoiceUi {
+            prefs: VoicePrefs::default(),
+            devices: None,
+            listed_at: None,
+            listing: None,
+            mic_test: None,
+            meter: -100.0,
+            share_devices: None,
+            share_listed_at: None,
+            share_listing: None,
+            test_deafened: false,
+            menu: None,
+            menu_drawn: 0,
+            hide_own_video_alert: None,
+        }
     }
 
     #[test]

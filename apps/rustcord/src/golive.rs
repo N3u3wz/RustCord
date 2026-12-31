@@ -1175,11 +1175,19 @@ impl RustCord {
                         change = Some(after > before);
                     }
                 };
+                let mut viewer_events: Vec<(Id, bool)> = Vec::new();
+                let me = self.store.me_id();
                 if let Some(g) = self.go_live.as_mut().filter(|_| mine) {
-                    let before = g.viewers.len();
+                    let before = g.viewers.clone();
                     g.viewers = ids(&d["viewer_ids"]);
                     if g.connected {
-                        note(before, g.viewers.len());
+                        note(before.len(), g.viewers.len());
+                        for id in g.viewers.iter().copied().filter(|id| !before.contains(id) && Some(*id) != me).take(5) {
+                            viewer_events.push((id, true));
+                        }
+                        for id in before.iter().copied().filter(|id| !g.viewers.contains(id) && Some(*id) != me).take(5) {
+                            viewer_events.push((id, false));
+                        }
                     }
                 }
                 if let Some(i) = watched {
@@ -1192,6 +1200,9 @@ impl RustCord {
                 }
                 if let Some(joined) = change {
                     self.voice_cue(if joined { crate::audio::Cue::StreamUserJoined } else { crate::audio::Cue::StreamUserLeft });
+                }
+                for (viewer, joined) in viewer_events {
+                    self.overlay_stream_viewer(viewer, joined);
                 }
             }
             "STREAM_DELETE" => {

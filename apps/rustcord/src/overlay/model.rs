@@ -153,6 +153,8 @@ pub enum NoticeKind {
     Welcome,
     /// A message: clicked, it opens in the overlay chat.
     Message { channel: Id },
+    /// Someone started or stopped watching your live stream.
+    StreamViewer,
 }
 
 /// What the overlay asks RustCord to do.

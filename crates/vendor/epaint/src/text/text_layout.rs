@@ -671,18 +671,61 @@ fn reorder_bidi_row(point_scale: PointScale, row: &mut Row, para_level: u8) {
         .collect();
     let order = unicode_bidi::BidiInfo::reorder_visual(&levels);
     let logical_x: Vec<f32> = row.glyphs.iter().map(|g| g.pos.x).collect();
+    let advance: Vec<f32> = row.glyphs.iter().map(|g| g.advance_width).collect();
+    let mut visual_pos = vec![0usize; order.len()];
+    for (k, &i) in order.iter().enumerate() {
+        visual_pos[i] = k;
+    }
+    // RustCord: room between consecutive logical glyphs that isn't part of
+    // either advance (pill padding, kerning) is kept at the same visual
+    // boundary. Inside a run it stays between the pair; between a
+    // left-to-right run inside right-to-left text and its neighbours it sits
+    // at the edge of the run block, not inside the run.
+    let mut run_of = vec![0usize; order.len()];
+    let mut run_max = Vec::new();
+    let mut run_start = 0;
+    while run_start < order.len() {
+        let level = row.glyphs[run_start].bidi_level;
+        let mut end = run_start + 1;
+        while end < order.len() && row.glyphs[end].bidi_level == level {
+            end += 1;
+        }
+        let id = run_max.len();
+        let mut max_pos = 0usize;
+        for i in run_start..end {
+            run_of[i] = id;
+            max_pos = max_pos.max(visual_pos[i]);
+        }
+        run_max.push(max_pos);
+        run_start = end;
+    }
+    let mut gap_after = vec![0.0f32; order.len()];
+    for i in 1..order.len() {
+        let gap = logical_x[i] - (logical_x[i - 1] + advance[i - 1]);
+        let (a, b) = (run_of[i - 1], run_of[i]);
+        let left = if a == b {
+            if visual_pos[i - 1] < visual_pos[i] { i - 1 } else { i }
+        } else {
+            order[run_max[a].min(run_max[b])]
+        };
+        gap_after[left] += gap;
+    }
     let pixels_per_point = point_scale.pixels_per_point();
 
     let mut pen = row.rect.min.x;
-    for (k, &i) in order.iter().enumerate() {
+    if para_level % 2 == 1 {
+        // A right-to-left row starts from its right edge: the leading space
+        // sits after the rightmost glyph, not before the leftmost one.
+        if let Some(&rightmost) = order.last() {
+            gap_after[rightmost] += row.rect.min.x;
+        }
+        pen = 0.0;
+        row.rect.min.x = 0.0;
+    }
+    let mut max_x = row.rect.min.x;
+    for &i in &order {
         let glyph = &mut row.glyphs[i];
-        // The room it takes: up to the next glyph when that comes next in
-        // the text too, else its advance.
-        let width = if !glyph.is_rtl() && order.get(k + 1) == Some(&(i + 1)) {
-            logical_x[i + 1] - logical_x[i]
-        } else {
-            glyph.advance_width
-        };
+        let width = advance[i] + gap_after[i];
         if glyph.unsnapped {
             glyph.pos.x = place_on_pixel_grid(pen * pixels_per_point, &mut glyph.uv_rect) / pixels_per_point;
             glyph.unsnapped = false;
@@ -690,8 +733,9 @@ fn reorder_bidi_row(point_scale: PointScale, row: &mut Row, para_level: u8) {
             glyph.pos.x = point_scale.round_to_pixel(pen);
         }
         pen += width;
+        max_x = max_x.max(glyph.max_x());
     }
-    row.rect.max.x = row.glyphs.iter().map(Glyph::max_x).fold(row.rect.min.x, f32::max);
+    row.rect.max.x = max_x.max(pen);
 }
 
 /// We ignore y at this stage

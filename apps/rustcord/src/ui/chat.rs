@@ -1785,6 +1785,24 @@ fn header_icon_off(ui: &mut Ui, t: &crate::style::Theme, glyph: &str, why: &str)
     b.on_hover_text(why);
 }
 
+/// What the DM header's call/video right-click menu does.
+#[derive(Clone, Copy, PartialEq)]
+enum CallHeaderAct {
+    Voice(bool),
+    Video(bool),
+}
+
+fn call_header_menu_id() -> egui::Id {
+    egui::Id::new("dm_call_header_menu")
+}
+
+/// Right-click on the DM header's call or video button: ring or start a
+/// silent call (voice or video).
+fn open_call_header_menu(ctx: &egui::Context, ch: Id, video: bool, at: Pos2) {
+    let now = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(call_header_menu_id(), (ch, video, at, now)));
+}
+
 /// Discord's mark for something new on a header button: an 8 px dot at its
 /// icon's bottom right, with a gap around it.
 fn header_dot(ui: &Ui, t: &crate::style::Theme, button: Rect) {
@@ -2166,7 +2184,7 @@ impl RustCord {
         let mut show_setup: Option<bool> = None;
         let mut edit_group = false;
         let mut title_menu: Option<egui::Pos2> = None;
-        let (mut start_call, mut start_video, mut toggle_group_members, mut open_invite) = (false, false, false, false);
+        let (mut start_call, mut start_video, mut toggle_group_members, mut open_invite): (Option<bool>, Option<bool>, bool, bool) = (None, None, false, false);
         // Shift held on a call button: join without ringing anyone, as on Discord.
         let ring = self.voice_ui.prefs.should_ring(ui.input(|i| i.modifiers.shift));
         let mut open_threads: Option<Pos2> = None;
@@ -2405,7 +2423,13 @@ impl RustCord {
                                     } else {
                                         format!("{} ({})", crate::i18n::tr("Start Video Call"), crate::i18n::tr(shift_hint))
                                     };
-                                    start_video = header_icon(ui, &t, crate::camera::CAMERA, filming, &tip).clicked();
+                                    let video_resp = header_icon(ui, &t, crate::camera::CAMERA, filming, &tip);
+                                    if video_resp.clicked() {
+                                        start_video = Some(ring);
+                                    }
+                                    if video_resp.secondary_clicked() {
+                                        open_call_header_menu(ui.ctx(), ch, true, video_resp.interact_pointer_pos().unwrap_or(video_resp.rect.left_bottom()));
+                                    }
                                 }
                                 let tip = match (in_call, running) {
                                     (true, _) => crate::i18n::tr("Show Call").to_string(),
@@ -2413,7 +2437,12 @@ impl RustCord {
                                     _ => format!("{} ({})", crate::i18n::tr("Start Voice Call"), crate::i18n::tr(shift_hint)),
                                 };
                                 let call_resp = header_icon(ui, &t, icon::PHONE_CALL, in_call, &tip);
-                                start_call = call_resp.clicked();
+                                if call_resp.clicked() {
+                                    start_call = Some(ring);
+                                }
+                                if call_resp.secondary_clicked() {
+                                    open_call_header_menu(ui.ctx(), ch, false, call_resp.interact_pointer_pos().unwrap_or(call_resp.rect.left_bottom()));
+                                }
                             }
                         }
                         // Discord's bell: mute the channel, or change its notifications
@@ -2478,7 +2507,7 @@ impl RustCord {
                 self.open_group_invite(ch);
             }
         }
-        if start_video {
+        if let Some(ring) = start_video {
             self.start_dm_video_call(ch, ring);
         }
         if jump_to_server {
@@ -2489,7 +2518,7 @@ impl RustCord {
             self.select_channel(Some(parent));
             return;
         }
-        if start_call {
+        if let Some(ring) = start_call {
             self.start_dm_call(ch, ring);
         }
         if let Some(at) = open_threads {
@@ -6943,26 +6972,50 @@ impl RustCord {
                     // Discord's lists: 16px in per level, the marker hanging left
                     // of the text, 4px between items.
                     LineKind::Bullet(depth) | LineKind::Numbered(_, depth) => {
-                        ui.horizontal_top(|ui| {
+                        let rtl = block_is_rtl(block);
+                        // Right-to-left lists mirror the row: the marker sits on
+                        // the right, the text beside it to the left.
+                        let layout = if rtl { Layout::right_to_left(Align::TOP) } else { Layout::left_to_right(Align::TOP) };
+                        ui.with_layout(layout, |ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             let indent = 16.0 * (depth as f32 + 1.0);
-                            let (slot, _) = ui.allocate_exact_size(vec2(indent, lh.unwrap_or(size + 6.0)), Sense::hover());
+                            let slot_h = lh.unwrap_or(size + 6.0);
+                            let (slot, _) = ui.allocate_exact_size(vec2(indent, slot_h), Sense::hover());
                             // The browser's list markers, as Discord shows them:
-                            // a disc, then a ring, then a square, 13 px left of the text.
-                            let mc = pos2(slot.right() - 13.0, slot.center().y);
-                            match kind {
-                                LineKind::Numbered(n, _) => {
-                                    let g = ui.painter().layout_no_wrap(format!("{n}."), FontId::proportional(size), color);
-                                    ui.painter().galley(pos2(slot.right() - g.size().x - 6.0, slot.top() + 1.0), g, color);
+                            // a disc, then a ring, then a square, 13 px from the text.
+                            if rtl {
+                                let mc = pos2(slot.left() + 13.0, slot.center().y);
+                                match kind {
+                                    LineKind::Numbered(n, _) => {
+                                        let g = ui.painter().layout_no_wrap(format!("{n}."), FontId::proportional(size), color);
+                                        ui.painter().galley(pos2(slot.left() + 6.0, slot.top() + 1.0), g, color);
+                                    }
+                                    _ if depth == 0 => {
+                                        ui.painter().circle_filled(mc, 2.6, color);
+                                    }
+                                    _ if depth == 1 => {
+                                        ui.painter().circle_stroke(mc, 2.3, Stroke::new(1.0_f32, color));
+                                    }
+                                    _ => {
+                                        ui.painter().rect_filled(Rect::from_center_size(mc, vec2(4.6, 4.6)), 0.0, color);
+                                    }
                                 }
-                                _ if depth == 0 => {
-                                    ui.painter().circle_filled(mc, 2.6, color);
-                                }
-                                _ if depth == 1 => {
-                                    ui.painter().circle_stroke(mc, 2.3, Stroke::new(1.0_f32, color));
-                                }
-                                _ => {
-                                    ui.painter().rect_filled(Rect::from_center_size(mc, vec2(4.6, 4.6)), 0.0, color);
+                            } else {
+                                let mc = pos2(slot.right() - 13.0, slot.center().y);
+                                match kind {
+                                    LineKind::Numbered(n, _) => {
+                                        let g = ui.painter().layout_no_wrap(format!("{n}."), FontId::proportional(size), color);
+                                        ui.painter().galley(pos2(slot.right() - g.size().x - 6.0, slot.top() + 1.0), g, color);
+                                    }
+                                    _ if depth == 0 => {
+                                        ui.painter().circle_filled(mc, 2.6, color);
+                                    }
+                                    _ if depth == 1 => {
+                                        ui.painter().circle_stroke(mc, 2.3, Stroke::new(1.0_f32, color));
+                                    }
+                                    _ => {
+                                        ui.painter().rect_filled(Rect::from_center_size(mc, vec2(4.6, 4.6)), 0.0, color);
+                                    }
                                 }
                             }
                             self.inline_row(t, ui, m, block_index, render_key, inlines, size, emoji_size, lh, color, forced, heading, actions);
@@ -8700,6 +8753,52 @@ impl RustCord {
         };
         let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new(("character_counter", ch.0)))).with_clip_rect(band);
         p.text(pos2(right, band.center().y), Align2::RIGHT_CENTER, format!("{len}/{limit}"), crate::style::medium(12.0), color);
+    }
+
+    // ---- DM call button menu ------------------------------------------------
+
+    /// The right-click menu on a DM's header call buttons (called every frame).
+    pub fn call_header_menu_ui(&mut self, ctx: &egui::Context) {
+        use super::guild_menu::{draw_menu, item, Row};
+        let id = call_header_menu_id();
+        let Some((ch, video, at, opened)) = ctx.data(|d| d.get_temp::<(Id, bool, Pos2, u64)>(id)) else { return };
+        let voice_rows = || {
+            vec![
+                item(None, crate::i18n::tr("Start Voice Call"), CallHeaderAct::Voice(true)),
+                item(None, crate::i18n::tr("Start Silent Call"), CallHeaderAct::Voice(false)),
+            ]
+        };
+        let video_rows = || {
+            vec![
+                item(None, crate::i18n::tr("Start Video Call"), CallHeaderAct::Video(true)),
+                item(None, crate::i18n::tr("Start Silent Video Call"), CallHeaderAct::Video(false)),
+            ]
+        };
+        let rows: Vec<Row<CallHeaderAct>> = if video {
+            let mut rows = video_rows();
+            rows.push(Row::Sep);
+            rows.extend(voice_rows());
+            rows
+        } else {
+            let mut rows = voice_rows();
+            rows.push(Row::Sep);
+            rows.extend(video_rows());
+            rows
+        };
+        let t = self.theme.clone();
+        let (mut picked, mut rects) = (None, Vec::new());
+        draw_menu(ctx, &t, id.with("area"), at, &rows, 0, &mut picked, &mut rects);
+        let now = ctx.cumulative_pass_nr();
+        let outside = now > opened + 1
+            && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !rects.iter().any(|r: &Rect| r.contains(p))));
+        if picked.is_some() || outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            ctx.data_mut(|d| d.remove::<(Id, bool, Pos2, u64)>(id));
+        }
+        match picked {
+            Some(CallHeaderAct::Voice(ring)) => self.start_dm_call(ch, ring),
+            Some(CallHeaderAct::Video(ring)) => self.start_dm_video_call(ch, ring),
+            None => {}
+        }
     }
 
     // ---- context menu -------------------------------------------------------

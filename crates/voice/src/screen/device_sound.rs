@@ -21,6 +21,8 @@ use tokio::sync::mpsc::Sender;
 const CHUNK: usize = 960 * 2;
 /// How often a sound input that was lost is looked for again.
 const RETRY: Duration = Duration::from_secs(2);
+/// How often the thread checks whether the chosen stream input changed.
+const POLL: Duration = Duration::from_millis(250);
 
 /// A running capture. Dropping it stops it.
 pub(super) struct DeviceSound {
@@ -77,13 +79,34 @@ impl DeviceSound {
                 };
                 let _ = opened_send.send(Ok(()));
                 // Until the share is over (the other end goes with it). The input can go and
-                // come back meanwhile, as when what a card records changes its format.
-                while stopped.recv_timeout(RETRY) == Err(mpsc::RecvTimeoutError::Timeout) {
+                // come back meanwhile, as when what a card records changes its format, or
+                // the chosen Stream Audio Input changes in the settings.
+                let mut revision = crate::settings::device_revision();
+                let mut retry_at = std::time::Instant::now() + RETRY;
+                loop {
+                    match stopped.recv_timeout(POLL) {
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        _ => break,
+                    }
+                    let current = crate::settings::device_revision();
+                    if current != revision {
+                        revision = current;
+                        stream = None;
+                        retry_at = std::time::Instant::now();
+                    }
                     if share.lost.load(Ordering::Acquire) {
                         stream = None;
                     }
-                    if stream.is_none() {
-                        stream = open(id, &share, &used).ok();
+                    if stream.is_none() && std::time::Instant::now() >= retry_at {
+                        match open(id, &share, &used) {
+                            Ok(next) => {
+                                stream = Some(next);
+                                retry_at = std::time::Instant::now() + RETRY;
+                            }
+                            Err(_) => {
+                                retry_at = std::time::Instant::now() + RETRY;
+                            }
+                        }
                     }
                 }
                 drop(stream);

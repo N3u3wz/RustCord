@@ -568,6 +568,25 @@ impl RustCord {
         true
     }
 
+    /// In game, someone joined (or left) your Go Live stream. Shown by the
+    /// Notifications widget alongside Discord's own notices.
+    pub(crate) fn overlay_stream_viewer(&mut self, viewer: Id, joined: bool) {
+        let prefs = &self.voice_ui.prefs;
+        if !prefs.game_overlay || !prefs.overlay_show_stream_viewers || self.overlay.window.is_none() {
+            return;
+        }
+        let profile = if self.store.me_id() == Some(viewer) {
+            self.store.me.as_ref()
+        } else {
+            self.store.users.get(&viewer)
+        };
+        let name = profile.map(|u| u.display_name().to_string()).unwrap_or_else(|| tr("A viewer").to_string());
+        let url = profile.map(avatar_url);
+        let avatar = url.map(|u| self.overlay_image(u, AVATAR_PX, true));
+        let body = tr(if joined { "started watching your stream" } else { "stopped watching your stream" }).to_string();
+        self.overlay.notice(NoticeKind::StreamViewer, name, body, avatar);
+    }
+
     /// A picture for the overlay (`round` for avatars), asked for if it isn't there yet.
     fn overlay_image(&mut self, url: String, px: u32, round: bool) -> ImageKey {
         let key = image_key(&url, px);

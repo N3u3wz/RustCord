@@ -483,6 +483,8 @@ pub struct MembersPage {
     pub applicant_loading: bool,
     pub applicant_error: Option<String>,
     pub applicant_seq: u64,
+    pub applicant_append: bool,
+    pub applicant_exhausted: bool,
     pub applicant_reject: Option<(Id, String)>,
 }
 
@@ -513,6 +515,8 @@ impl MembersPage {
             applicant_loading: false,
             applicant_error: None,
             applicant_seq: 0,
+            applicant_append: false,
+            applicant_exhausted: false,
             applicant_reject: None,
         }
     }
@@ -1801,7 +1805,28 @@ impl RustCord {
         let status = m.applicant_status;
         m.applicant_loading = true;
         m.applicant_error = None;
+        m.applicant_append = false;
+        m.applicant_exhausted = false;
         let path = format!("/guilds/{gid}/requests?status={status}&limit=50");
+        self.api_results.retain(|k, _| !k.starts_with("gp:applicants:") || *k == tag);
+        self.api(&tag, Method::GET, path, None);
+    }
+
+    fn applicants_fetch_more(&mut self, gid: Id) {
+        let Some(status) = self.guild_pages.members.as_ref().map(|m| m.applicant_status) else { return };
+        let last_id = self
+            .store
+            .guild_applicants
+            .get(&gid)
+            .and_then(|b| b.items.iter().filter(|a| a.status == status).min_by_key(|a| a.id).map(|a| a.id));
+        let Some(last_id) = last_id else { return };
+        let Some(m) = self.guild_pages.members.as_mut() else { return };
+        m.applicant_seq += 1;
+        let tag = format!("gp:applicants:{}", m.applicant_seq);
+        m.applicant_loading = true;
+        m.applicant_error = None;
+        m.applicant_append = true;
+        let path = format!("/guilds/{gid}/requests?status={status}&limit=50&before={}", last_id.0);
         self.api_results.retain(|k, _| !k.starts_with("gp:applicants:") || *k == tag);
         self.api(&tag, Method::GET, path, None);
     }
@@ -1812,23 +1837,35 @@ impl RustCord {
         if let Some(res) = self.api_take(&current) {
             match res {
                 Ok(v) => {
+                    let append = self.guild_pages.members.as_ref().is_some_and(|m| m.applicant_append);
+                    let mut fetched = 0usize;
                     let bucket = self.store.guild_applicants.entry(gid).or_default();
-                    bucket.items.clear();
+                    if !append {
+                        bucket.items.clear();
+                    }
                     for item in v["guild_join_requests"].as_array().into_iter().flatten() {
                         if let Some(app) = crate::store::Applicant::from_value(item) {
-                            bucket.items.push(app);
+                            fetched += 1;
+                            if !bucket.items.iter().any(|a| a.id == app.id) {
+                                bucket.items.push(app);
+                            }
                         }
                     }
-                    bucket.total = v["total"].as_u64().or_else(|| Some(bucket.items.len() as u64));
+                    let total = v["total"].as_u64().or_else(|| Some(bucket.items.len() as u64));
+                    bucket.total = total;
                     bucket.fetched_status = Some(status.to_string());
+                    let exhausted = fetched < 50 || total.is_some_and(|t| bucket.items.len() as u64 >= t);
                     if let Some(m) = self.guild_pages.members.as_mut() {
                         m.applicant_loading = false;
+                        m.applicant_append = false;
+                        m.applicant_exhausted = exhausted;
                         m.applicant_error = None;
                     }
                 }
                 Err(e) => {
                     if let Some(m) = self.guild_pages.members.as_mut() {
                         m.applicant_loading = false;
+                        m.applicant_append = false;
                         m.applicant_error = Some(e);
                     }
                 }
@@ -1846,6 +1883,7 @@ impl RustCord {
 
     fn applicants_tab_ui(&mut self, ui: &mut Ui, t: &Theme, gid: Id) {
         let mut refetch = false;
+        let mut load_more = false;
         let mut approve: Vec<Id> = Vec::new();
         let mut reject: Option<(Id, String)> = None;
         let mut interview: Option<Id> = None;
@@ -1894,8 +1932,15 @@ impl RustCord {
                 });
                 ui.add_space(12.0);
 
-                let (loading, err, status, query, mut rejecting) = match self.guild_pages.members.as_mut() {
-                    Some(m) => (m.applicant_loading, m.applicant_error.clone(), m.applicant_status, m.applicant_search.trim().to_lowercase(), m.applicant_reject.clone()),
+                let (loading, err, status, query, mut rejecting, exhausted) = match self.guild_pages.members.as_mut() {
+                    Some(m) => (
+                        m.applicant_loading,
+                        m.applicant_error.clone(),
+                        m.applicant_status,
+                        m.applicant_search.trim().to_lowercase(),
+                        m.applicant_reject.clone(),
+                        m.applicant_exhausted,
+                    ),
                     None => return,
                 };
                 if loading {
@@ -1915,6 +1960,13 @@ impl RustCord {
                 }
 
                 let now_ms = Utc::now().timestamp_millis();
+                let (loaded, total) = self
+                    .store
+                    .guild_applicants
+                    .get(&gid)
+                    .map(|b| (b.items.iter().filter(|a| a.status == status).count(), b.total))
+                    .unwrap_or((0, None));
+                let has_more = !exhausted && total.is_some_and(|t| t as usize > loaded);
                 let items: Vec<crate::store::Applicant> = self
                     .store
                     .guild_applicants
@@ -1942,6 +1994,14 @@ impl RustCord {
                         ui.add_space(pad);
                         ui.label(RichText::new(crate::i18n::tr("No applications found.")).color(t.text_muted));
                     });
+                    if has_more {
+                        ui.horizontal(|ui| {
+                            ui.add_space(pad);
+                            if ui.button(crate::i18n::tr("Load more")).clicked() {
+                                load_more = true;
+                            }
+                        });
+                    }
                     return;
                 }
 
@@ -2029,6 +2089,14 @@ impl RustCord {
                     });
                     ui.add_space(8.0);
                 }
+                if has_more {
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        if ui.button(crate::i18n::tr("Load more")).clicked() {
+                            load_more = true;
+                        }
+                    });
+                }
                 if let Some(m) = self.guild_pages.members.as_mut() {
                     m.applicant_reject = rejecting;
                 }
@@ -2065,6 +2133,9 @@ impl RustCord {
         }
         if refetch {
             self.applicants_fetch(gid);
+        }
+        if load_more {
+            self.applicants_fetch_more(gid);
         }
     }
 
@@ -2259,7 +2330,19 @@ impl RustCord {
                         let color = roles.iter().filter(|r| r.color != 0 && row.roles.contains(&r.id)).max_by_key(|r| r.position).map(|r| rgb(r.color)).unwrap_or(t.header_primary);
                         let np = ui.painter_at(Rect::from_x_y_ranges((av.right() + 8.0)..=(col(1) - 10.0), r.y_range()));
                         let nr = np.text(pos2(av.right() + 10.0, cy - 8.0), Align2::LEFT_CENTER, &display, bold_font(14.0), color);
-                        super::paint_bot_badge(&np, nr.right() + 4.0, cy - 8.0, &row.user, &t);
+                        let mut nx = nr.right() + 4.0;
+                        if let Some(edge) = super::paint_bot_badge(&np, nx, cy - 8.0, &row.user, &t) {
+                            nx = edge + 4.0;
+                        }
+                        if row.pending {
+                            let amber = Color32::from_rgb(240, 178, 50);
+                            let g = np.layout_no_wrap(crate::i18n::tr("Pending").to_string(), bold_font(10.0), amber);
+                            let pill = Rect::from_min_size(pos2(nx, cy - 8.0), vec2(g.size().x + 12.0, 16.0));
+                            if pill.right() <= col(1) - 10.0 {
+                                np.rect_filled(pill, 4.0, amber.gamma_multiply(0.18));
+                                np.galley(pos2(pill.left() + 6.0, cy - g.size().y / 2.0), g, amber);
+                            }
+                        }
                         np.text(pos2(av.right() + 10.0, cy + 10.0), Align2::LEFT_CENTER, crate::streamer::username(&row.user), FontId::proportional(12.0), t.text_muted);
                         // Member since / joined Discord (full date on hover).
                         let created = DateTime::from_timestamp_millis(row.user.id.timestamp_ms() as i64);

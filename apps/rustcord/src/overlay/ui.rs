@@ -673,7 +673,7 @@ fn notifications(ui: &mut Ui, state: &mut State, input: &Input, out: &mut Output
                                 keybind_sentence(ui, tr("Press {keybind} to open Discord Overlay"), &input.model.keybind);
                             });
                         }
-                        NoticeKind::Message { .. } => {
+                        NoticeKind::Message { .. } | NoticeKind::StreamViewer => {
                             avatar(ui, input, n.avatar, n.id, &n.title, 40.0, false);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;

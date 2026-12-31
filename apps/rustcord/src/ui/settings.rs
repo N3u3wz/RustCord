@@ -4577,6 +4577,7 @@ impl RustCord {
     /// live routing summary.
     fn streaming_devices_settings(&mut self, ui: &mut Ui, t: &Theme) {
         self.voice_ui.want_devices(ui.ctx());
+        self.voice_ui.want_share_devices(ui.ctx(), false);
         let gap = 24.0;
         let two = (ui.available_width() - gap) / 2.0 >= 180.0;
         let col = if two { (ui.available_width() - gap) / 2.0 } else { ui.available_width() };
@@ -4630,6 +4631,57 @@ impl RustCord {
             self.voice_ui.choose_stream_device(input, id, name);
         }
 
+        // Capture cards and cameras offered by Go Live -> Devices. Listing
+        // happens off the UI thread; nothing is opened so camera lights stay off.
+        ui.add_space(18.0);
+        let mut refresh_devices = false;
+        ui.horizontal(|ui| {
+            field_label(ui, t, "Capture Cards & Cameras");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if secondary_button(ui, t, "Refresh").clicked() {
+                    refresh_devices = true;
+                }
+            });
+        });
+        if refresh_devices {
+            self.voice_ui.want_share_devices(ui.ctx(), true);
+        }
+        let devices = self.voice_ui.share_devices.clone();
+        Frame::none()
+            .fill(t.bg_secondary)
+            .rounding(8.0)
+            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                match &devices {
+                    None => {
+                        ui.label(RichText::new(crate::i18n::tr("Looking for capture cards and cameras…")).size(13.0).color(t.text_muted));
+                    }
+                    Some(list) if list.is_empty() => {
+                        ui.label(RichText::new(crate::i18n::tr("No capture cards or cameras found.")).size(13.0).color(t.text_muted));
+                    }
+                    Some(list) => {
+                        for device in list {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(RichText::new(icon::TV).font(icon_font(16.0)).color(t.interactive_normal));
+                                ui.label(RichText::new(&device.name).size(13.5).color(t.header_primary));
+                                ui.label(
+                                    RichText::new(crate::i18n::tr("Capture device / camera"))
+                                        .size(12.0)
+                                        .color(t.text_muted),
+                                );
+                            });
+                        }
+                    }
+                }
+            });
+        note(
+            ui,
+            t,
+            "Share these from Go Live -> Devices. Their sound follows Stream Audio Input (Automatic matches the device's own sound input).",
+        );
+
         ui.add_space(12.0);
         // Active routing summary card so users can confirm where each signal goes.
         Frame::none()
@@ -4650,6 +4702,13 @@ impl RustCord {
                         ui.label(RichText::new(v).size(13.0).color(t.text_normal));
                     });
                 }
+                ui.add_space(8.0);
+                if secondary_button(ui, t, "Test Stream Output").clicked() {
+                    if !voice::test_stream_output() {
+                        self.voice_cue(crate::audio::Cue::Join);
+                    }
+                }
+                note(ui, t, "Plays a short test tone on the Watched Streams Output, or the call output when sharing it.");
             });
     }
 

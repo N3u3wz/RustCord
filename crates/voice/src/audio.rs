@@ -957,7 +957,7 @@ impl StreamOutput {
             gate.ready.store(true, Ordering::Release);
             match build_output(&dev, &gate, 1, 0) {
                 Ok(speakers) => {
-                    if speakers.stream.play().is_err() {
+                    if !gate.acknowledge(1) || speakers.stream.play().is_err() {
                         self.failed_for = Some((rev, wanted));
                         return false;
                     }
@@ -989,6 +989,43 @@ impl StreamOutput {
         let _ = speakers.output.push(frame);
         true
     }
+}
+
+/// Play a short two-note test tone through the separate watched-stream output
+/// device. Returns `false` when no separate stream output is selected (or the
+/// test thread could not start), so the caller can fall back to the normal
+/// call cue on the voice output.
+pub fn test_stream_output() -> bool {
+    let wanted = crate::settings::wanted_stream_output();
+    if wanted.is_none() || wanted == crate::settings::wanted_devices().1 {
+        return false;
+    }
+    let spawned = std::thread::Builder::new().name("rustcord-stream-output-test".into()).spawn(|| {
+        let mut out = StreamOutput::default();
+        let sample_rate = 48_000.0f32;
+        // 40 frames of 20 ms = 800 ms; a note change halfway makes the test
+        // tone distinct from the call's Join chime.
+        for n in 0..40usize {
+            let start = n as f32 * 0.02;
+            let mut frame = [[0.0f32; 2]; 960];
+            for (i, sample) in frame.iter_mut().enumerate() {
+                let t = start + i as f32 / sample_rate;
+                let fade = (t / 0.02).clamp(0.0, 1.0).min(((0.8 - t) / 0.08).clamp(0.0, 1.0));
+                let frequency = if t < 0.4 { 660.0 } else { 880.0 };
+                let value = (t * frequency * std::f32::consts::TAU).sin() * 0.22 * fade;
+                *sample = [value, value];
+            }
+            if !out.push(frame) {
+                if n == 0 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Let the ring drain before StreamOutput drops and stops the stream.
+        std::thread::sleep(Duration::from_millis(140));
+    });
+    spawned.is_ok()
 }
 /// Build (not start) a speaker stream fed from fresh rings, in the first of the device's
 /// `output_configs` that opens. The first `skip` of them, which opened and then didn't

@@ -99,7 +99,7 @@ use tokio::sync::{oneshot, watch};
 use transport::{Controls, Credentials, Status};
 use zeroize::Zeroizing;
 
-pub use audio::{call_input_level_db, call_microphone_problem, MicrophoneProblem};
+pub use audio::{call_input_level_db, call_microphone_problem, test_stream_output, MicrophoneProblem};
 pub use mic_app::AppAudio;
 pub use ogg_opus::{OPUS_RATE, OggOpus};
 pub use regions::{RegionLatency, RegionServers, rank_regions};
