@@ -701,7 +701,9 @@ fn reorder_bidi_row(point_scale: PointScale, row: &mut Row, para_level: u8) {
     }
     let mut gap_after = vec![0.0f32; order.len()];
     for i in 1..order.len() {
-        let gap = logical_x[i] - (logical_x[i - 1] + advance[i - 1]);
+        // (Glyphs placed on the pixel grid can sit a fraction left of the
+        // exact pen; that is not a gap to keep, unlike real padding.)
+        let gap = (logical_x[i] - (logical_x[i - 1] + advance[i - 1])).max(0.0);
         let (a, b) = (run_of[i - 1], run_of[i]);
         let left = if a == b {
             if visual_pos[i - 1] < visual_pos[i] { i - 1 } else { i }
