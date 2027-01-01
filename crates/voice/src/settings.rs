@@ -21,6 +21,10 @@ pub struct AudioSettings {
     pub input_device: Option<String>,
     /// Speakers ([`AudioDevice::id`]); `None` follows the system default.
     pub output_device: Option<String>,
+    /// Separate speakers for watched Go Live streams; `None` shares `output_device`.
+    pub stream_output_device: Option<String>,
+    /// Manual audio input for shared capture/camera devices; `None` auto-matches the device.
+    pub stream_input_device: Option<String>,
     /// Microphone gain, `0.0..=1.0` (Discord's Microphone Volume).
     pub input_volume: f32,
     /// Manual gain in dB, counted by the meter and send gate.
@@ -61,6 +65,8 @@ impl Default for AudioSettings {
         Self {
             input_device: None,
             output_device: None,
+            stream_output_device: None,
+            stream_input_device: None,
             input_volume: 1.0,
             microphone_boost: 0.0,
             output_volume: 1.0,
@@ -84,6 +90,7 @@ static AUTO_SENSITIVITY: AtomicBool = AtomicBool::new(false);
 static OPEN_MIC: AtomicBool = AtomicBool::new(false);
 static LISTEN: AtomicBool = AtomicBool::new(false);
 static DEVICES: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
+static STREAM_DEVICES: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
 /// Bumped when a chosen device changes, so the worker only reopens on real changes.
 static DEVICE_REVISION: AtomicU64 = AtomicU64::new(0);
 static BOOST_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
@@ -98,6 +105,11 @@ static STREAM_ATTENUATION: AtomicU32 = AtomicU32::new(0);
 
 fn devices() -> std::sync::MutexGuard<'static, (Option<String>, Option<String>)> {
     DEVICES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+fn stream_devices() -> std::sync::MutexGuard<'static, (Option<String>, Option<String>)> {
+    STREAM_DEVICES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -138,8 +150,20 @@ pub fn set_audio_settings(settings: &AudioSettings) {
     STREAM_ATTENUATION.store(attenuation.to_bits(), Ordering::Release);
     let mut chosen = devices();
     let wanted = (settings.input_device.clone(), settings.output_device.clone());
+    let mut bumped = false;
     if *chosen != wanted {
         *chosen = wanted;
+        bumped = true;
+    }
+    drop(chosen);
+    let mut schosen = stream_devices();
+    let swanted = (settings.stream_input_device.clone(), settings.stream_output_device.clone());
+    if *schosen != swanted {
+        *schosen = swanted;
+        bumped = true;
+    }
+    drop(schosen);
+    if bumped {
         DEVICE_REVISION.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -147,9 +171,12 @@ pub fn set_audio_settings(settings: &AudioSettings) {
 /// The preferences currently in effect.
 pub fn audio_settings() -> AudioSettings {
     let (input_device, output_device) = devices().clone();
+    let (stream_input_device, stream_output_device) = stream_devices().clone();
     AudioSettings {
         input_device,
         output_device,
+        stream_output_device,
+        stream_input_device,
         input_volume: input_gain(),
         microphone_boost: 20.0 * f32::from_bits(BOOST_GAIN.load(Ordering::Acquire)).log10(),
         output_volume: output_gain(),
@@ -335,6 +362,14 @@ pub(crate) fn device_revision() -> u64 {
 /// (microphone, speakers) chosen; `None` is the system default.
 pub(crate) fn wanted_devices() -> (Option<String>, Option<String>) {
     devices().clone()
+}
+/// Separate stream audio input override (`None`: auto-match capture device).
+pub(crate) fn wanted_stream_input() -> Option<String> {
+    stream_devices().0.clone()
+}
+/// Separate watched-stream speakers (`None`: follow the call's output device).
+pub(crate) fn wanted_stream_output() -> Option<String> {
+    stream_devices().1.clone()
 }
 
 /// Scale a frame in place (skipped at unity gain).
@@ -757,6 +792,8 @@ mod tests {
             automatic_sensitivity: true,
             open_mic: true,
             stream_attenuation: 7.0,
+            stream_output_device: None,
+            stream_input_device: None,
         });
         let now = audio_settings();
         assert!((now.microphone_boost - 24.0).abs() < 0.001);

@@ -937,6 +937,7 @@ pub(crate) async fn run(
     let mut capture_reset = true;
     let mut local_activity = 0;
     let mut last_speakers: Vec<u64> = Vec::with_capacity(MAX_PARTICIPANTS);
+    let mut stream_output = crate::audio::StreamOutput::default();
     let mut current_speakers: Vec<u64> = Vec::with_capacity(MAX_PARTICIPANTS);
     // Users the voice server announced (opcode 11) and has not removed (opcode 13).
     let mut roster: Vec<u64> = Vec::new();
@@ -1356,7 +1357,25 @@ pub(crate) async fn run(
                     // Watched Go Live audio joins the participants' voices, lower while
                     // one of them is heard talking ("Stream Attenuation").
                     let talking = mixer.heard_speaking(&control.user_volumes, control.default_volume);
-                    if let Some(frame) = streams.mix(frame, true, stalled, talking) {
+                    if streams.has_separate_output() {
+                        let (mut call_frame, stream_frame) = streams.mix_split(frame, true, stalled, talking);
+                        if let Some(sf) = stream_frame {
+                            if !stream_output.push(sf) {
+                                // Secondary device unavailable: mix back into main call speakers.
+                                let dst = call_frame.get_or_insert([[0.0; 2]; 960]);
+                                let boost = crate::volume_limit() > 200;
+                                for (out, src) in dst.iter_mut().zip(sf) {
+                                    for (o, s) in out.iter_mut().zip(src) {
+                                        let sum = *o + s;
+                                        *o = if boost { sum } else { sum.clamp(-1.0, 1.0) };
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(cf) = call_frame {
+                            let _ = playback.try_send(cf);
+                        }
+                    } else if let Some(frame) = streams.mix(frame, true, stalled, talking) {
                         // A full playback queue drops this frame rather than stalling the clock.
                         let _ = playback.try_send(frame);
                     }

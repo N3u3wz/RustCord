@@ -102,6 +102,57 @@ impl StreamMix {
         self.snapshot().len()
     }
 
+    /// True when watched Go Live audio should be routed to its own output device.
+    pub fn has_separate_output(&self) -> bool {
+        let Some(stream_out) = crate::settings::wanted_stream_output() else {
+            return false;
+        };
+        Some(stream_out) != crate::settings::wanted_devices().1
+    }
+
+    /// One call tick with separate call-voice and watched-stream outputs.
+    pub fn mix_split(&self, call: Option<Frame>, enabled: bool, stalled: bool, talking: bool) -> (Option<Stereo>, Option<Stereo>) {
+        let voices = crate::settings::voices();
+        let call = call.map(|mut frame| {
+            crate::settings::scale(&mut frame, voices);
+            both(&frame)
+        });
+        let inputs = self.snapshot();
+        if inputs.is_empty() {
+            return (call, None);
+        }
+        let streams = crate::settings::streams();
+        let target = if talking && voices > 0.0 { crate::settings::stream_attenuation() } else { 0.0 };
+        let from = f32::from_bits(self.lowered.load(Ordering::Relaxed));
+        let rate = if target > from { ATTENUATION_ATTACK } else { ATTENUATION_RELEASE };
+        let mut to = from + (target - from) * rate;
+        if (to - target).abs() < 0.001 {
+            to = target;
+        }
+        self.lowered.store(to.to_bits(), Ordering::Relaxed);
+        let step = (to - from) / 960.0;
+        let mut output: Option<Stereo> = None;
+        let boost = crate::volume_limit() > 200;
+        for input in inputs.iter() {
+            let volume = input.volume.load(Ordering::Relaxed);
+            let Some(frame) = input.playout.next(&input.receive, volume, enabled, stalled) else {
+                continue;
+            };
+            if let Some(presentation) = &frame.presentation {
+                presentation.played(Instant::now() + OUTPUT_LATENCY);
+            }
+            let mixed = output.get_or_insert([[0.0; 2]; 960]);
+            for (i, (out, sample)) in mixed.iter_mut().zip(frame.samples).enumerate() {
+                let gain = streams * (1.0 - (from + step * (i + 1) as f32));
+                for (out, sample) in out.iter_mut().zip(sample) {
+                    let sum = *out + sample * gain;
+                    *out = if boost { sum } else { sum.clamp(-1.0, 1.0) };
+                }
+            }
+        }
+        (call, output)
+    }
+
     /// One call tick: add every watched stream, in stereo, to `call` (None when no
     /// participant spoke), which plays on both sides.
     /// While `enabled` is false (deafened, or the call is not secure) queued PCM is dropped.
