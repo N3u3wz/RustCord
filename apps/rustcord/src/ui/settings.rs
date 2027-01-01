@@ -4744,6 +4744,10 @@ impl RustCord {
         ui.add_space(12.0);
         self.speaking_ring_ui(ui, t);
         self.proto_toggle(ui, t, super::call_faces::SHOWN, "Show who is in your call", "Their pictures at the bottom left, under Voice Connected, with who talks and who is muted.", false, false, true);
+        if let Some(v) = toggle_row(ui, t, "Silent Calls by Default", "Start DM and group calls without ringing others. Hold Shift while clicking Call to ring.", self.voice_ui.prefs.silent_calls_default) {
+            self.voice_ui.prefs.silent_calls_default = v;
+            self.voice_ui.changed();
+        }
 
         section(ui, t, 1, "Camera");
         self.camera_settings(ui, t);

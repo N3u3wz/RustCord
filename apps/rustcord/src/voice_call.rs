@@ -627,6 +627,8 @@ pub struct VoicePrefs {
     pub stream_fps: u32,
     /// Go Live's "Mute stream audio": share the picture without the computer's sound.
     pub mute_stream_audio: bool,
+    /// Start DM and Group DM calls silently without ringing by default (Shift+Click rings instead).
+    pub silent_calls_default: bool,
     /// Game Overlay (`overlay/`): Discord's in-game overlay, shown over
     /// games. On for new Windows installs, as in Discord's desktop app (off
     /// elsewhere, where it's new: Discord has none there); the switch of the
@@ -747,11 +749,17 @@ impl Default for VoicePrefs {
             overlay_notify_welcome: true,
             overlay_widgets: OverlayLayout::default(),
             overlay_off_games: Vec::new(),
+            silent_calls_default: false,
         }
     }
 }
 
 impl VoicePrefs {
+    /// Whether starting a DM/Group DM call should ring the other participant(s),
+    /// given whether Shift is held (`silent_calls_default` inverts the modifier).
+    pub fn should_ring(&self, shift: bool) -> bool {
+        if self.silent_calls_default { shift } else { !shift }
+    }
     /// Whether the Game Overlay shows over a game (its program's file name).
     pub fn overlay_on_for(&self, exe: &str) -> bool {
         !self.overlay_off_games.iter().any(|g| g.exe == exe)

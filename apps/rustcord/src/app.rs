@@ -550,9 +550,9 @@ pub struct RustCord {
     pub guild_pages: crate::ui::guild_pages::GuildPages,
     /// Text to send once a newly opened DM channel arrives.
     pub pending_dm: Option<(Id, String)>,
-    /// A call (with the camera: true) to start once a newly opened DM
+    /// A call `(user, video, ring)` to start once a newly opened DM
     /// channel with this user arrives.
-    pub pending_dm_call: Option<(Id, bool)>,
+    pub pending_dm_call: Option<(Id, bool, bool)>,
     pub audio: crate::audio::AudioPlayer,
     /// The inline video that is playing (one at a time), and its channel.
     pub video_player: Option<crate::video_player::VideoPlayer>,
@@ -3063,12 +3063,12 @@ impl RustCord {
                             self.send_message(id, text);
                         }
                     }
-                    if let Some((user, video)) = self.pending_dm_call.take() {
+                    if let Some((user, video, ring)) = self.pending_dm_call.take() {
                         if Some(user) == recipient {
                             if video {
-                                self.start_dm_video_call(id, true);
+                                self.start_dm_video_call(id, ring);
                             } else {
-                                self.start_dm_call(id, true);
+                                self.start_dm_call(id, ring);
                             }
                         }
                     }
