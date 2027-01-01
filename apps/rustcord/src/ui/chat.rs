@@ -2148,8 +2148,10 @@ impl RustCord {
         let mut edit_group = false;
         let mut title_menu: Option<egui::Pos2> = None;
         let (mut start_call, mut start_video, mut toggle_group_members, mut open_invite) = (false, false, false, false);
-        // Shift held on a call button: join without ringing anyone, as on Discord.
-        let ring = !ui.input(|i| i.modifiers.shift);
+        // Shift held on a call button: join without ringing anyone (inverted when
+        // "Silent Calls by Default" is enabled).
+        let ring = self.voice_ui.prefs.should_ring(ui.input(|i| i.modifiers.shift));
+        let mut silent_call_override: Option<bool> = None;
         let mut open_threads: Option<Pos2> = None;
         let mut go_parent: Option<Id> = None;
         let mut jump_to_server = false;
@@ -2374,17 +2376,56 @@ impl RustCord {
                                 header_icon_off(ui, &t, crate::camera::CAMERA, why);
                                 header_icon_off(ui, &t, icon::PHONE_CALL, why);
                             } else {
+                                let shift_hint = if self.voice_ui.prefs.silent_calls_default {
+                                    "Shift+Click to Ring"
+                                } else {
+                                    "Shift+Click for Silent Call"
+                                };
                                 if !cfg!(target_os = "macos") || self.prefs.experiments.macos_cameras {
                                     let filming = in_call && self.camera.on.is_some();
-                                    let tip = if running { crate::i18n::tr("Join Video Call") } else { crate::i18n::tr("Start Video Call") };
-                                    start_video = header_icon(ui, &t, crate::camera::CAMERA, filming, tip).clicked();
+                                    let tip = if running {
+                                        crate::i18n::tr("Join Video Call").to_string()
+                                    } else {
+                                        format!("{} ({})", crate::i18n::tr("Start Video Call"), crate::i18n::tr(shift_hint))
+                                    };
+                                    let vresp = header_icon(ui, &t, crate::camera::CAMERA, filming, &tip);
+                                    start_video = vresp.clicked();
+                                    if !running {
+                                        vresp.context_menu(|ui| {
+                                            if ui.button(crate::i18n::tr("Start Video Call")).clicked() {
+                                                silent_call_override = Some(true);
+                                                start_video = true;
+                                                ui.close_menu();
+                                            }
+                                            if ui.button(crate::i18n::tr("Start Silent Video Call")).clicked() {
+                                                silent_call_override = Some(false);
+                                                start_video = true;
+                                                ui.close_menu();
+                                            }
+                                        });
+                                    }
                                 }
                                 let tip = match (in_call, running) {
-                                    (true, _) => crate::i18n::tr("Show Call"),
-                                    (_, true) => crate::i18n::tr("Join Voice Call"),
-                                    _ => crate::i18n::tr("Start Voice Call"),
+                                    (true, _) => crate::i18n::tr("Show Call").to_string(),
+                                    (_, true) => crate::i18n::tr("Join Voice Call").to_string(),
+                                    _ => format!("{} ({})", crate::i18n::tr("Start Voice Call"), crate::i18n::tr(shift_hint)),
                                 };
-                                start_call = header_icon(ui, &t, icon::PHONE_CALL, in_call, tip).clicked();
+                                let cresp = header_icon(ui, &t, icon::PHONE_CALL, in_call, &tip);
+                                start_call = cresp.clicked();
+                                if !in_call && !running {
+                                    cresp.context_menu(|ui| {
+                                        if ui.button(crate::i18n::tr("Start Voice Call")).clicked() {
+                                            silent_call_override = Some(true);
+                                            start_call = true;
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(crate::i18n::tr("Start Silent Call")).clicked() {
+                                            silent_call_override = Some(false);
+                                            start_call = true;
+                                            ui.close_menu();
+                                        }
+                                    });
+                                }
                             }
                         }
                         // Discord's bell: mute the channel, or change its notifications
@@ -2449,8 +2490,9 @@ impl RustCord {
                 self.open_group_invite(ch);
             }
         }
+        let call_ring = silent_call_override.unwrap_or(ring);
         if start_video {
-            self.start_dm_video_call(ch, ring);
+            self.start_dm_video_call(ch, call_ring);
         }
         if jump_to_server {
             self.go_to_server(ch);
@@ -2461,7 +2503,7 @@ impl RustCord {
             return;
         }
         if start_call {
-            self.start_dm_call(ch, ring);
+            self.start_dm_call(ch, call_ring);
         }
         if let Some(at) = open_threads {
             if self.threads_popout.take().is_none() {

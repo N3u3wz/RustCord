@@ -23,6 +23,7 @@ const DM_MUTE_FOR: u16 = 20;
 const DM_CLEAR_LOG: u16 = 29;
 const DM_COPY_USER: u16 = 30;
 const DM_RING: u16 = 31;
+const DM_SILENT_CALL: u16 = 32;
 /// The DM menu's Favorites rows (after the mute lengths).
 const DM_FAV_ADD: u16 = 40;
 const DM_FAV_REMOVE: u16 = 41;
@@ -3663,7 +3664,11 @@ impl RustCord {
         if person.is_some() {
             rows.push(row(None, "Profile", false, true, 2));
         }
-        rows.push(row(None, "Call", false, true, 3));
+        let call_running = self.dm_call_running(id);
+        rows.push(row(None, if call_running { "Join Call" } else { "Call" }, false, true, 3));
+        if !call_running {
+            rows.push(row(None, "Start Silent Call", false, true, DM_SILENT_CALL));
+        }
         let ring = person.as_ref().and_then(|u| self.ring_action(u.id).map(|(ch, label)| (ch, u.id, label)));
         if let Some((_, _, label)) = ring {
             rows.push(row(None, label, false, true, DM_RING));
@@ -3748,7 +3753,11 @@ impl RustCord {
                     self.open_profile(user, None, at + vec2(196.0, 0.0));
                 }
             }
-            Some(3) => self.start_dm_call(id, true),
+            Some(3) => {
+                let ring = self.voice_ui.prefs.should_ring(ctx.input(|i| i.modifiers.shift));
+                self.start_dm_call(id, ring);
+            }
+            Some(DM_SILENT_CALL) => self.start_dm_call(id, false),
             Some(DM_RING) => {
                 if let Some((channel, user, _)) = ring {
                     self.ring_person(channel, user);
