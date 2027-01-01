@@ -549,6 +549,9 @@ impl FontImpl {
         buffer.set_pre_context(before);
         buffer.set_post_context(after);
         buffer.guess_segment_properties();
+        if text.chars().any(|c| c >= '\u{590}' && matches!(unicode_bidi::bidi_class(c), unicode_bidi::BidiClass::AL | unicode_bidi::BidiClass::R)) {
+            buffer.set_direction(rustybuzz::Direction::RightToLeft);
+        }
         let shaped = rustybuzz::shape(face, &[], buffer);
 
         // HarfBuzz works in font units; ab_glyph's scale is the font's

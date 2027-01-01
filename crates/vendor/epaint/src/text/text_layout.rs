@@ -57,6 +57,11 @@ struct Paragraph {
 
     /// In case of an empty paragraph ("\n"), use this as height.
     pub empty_paragraph_height: f32,
+
+    /// RustCord: glyph index ranges occupied by multi-codepoint native emoji
+    /// sequences so BiDi analysis treats each emoji as a single neutral object
+    /// (`U+FFFC`) instead of letting ZWJ/flags leak bidi classes.
+    emoji_ranges: Vec<std::ops::Range<usize>>,
 }
 
 impl Paragraph {
@@ -67,6 +72,7 @@ impl Paragraph {
             section_index_at_start,
             glyphs: vec![],
             empty_paragraph_height: 0.0,
+            emoji_ranges: vec![],
         }
     }
 }
@@ -218,7 +224,10 @@ fn layout_section(
                 emoji_rest -= 1;
                 0.0
             } else {
-                emoji_rest = crate::emoji::emoji_len(&emoji_chars, chr_index).unwrap_or(1) - 1;
+                let len = crate::emoji::emoji_len(&emoji_chars, chr_index).unwrap_or(1);
+                let gstart = paragraph.glyphs.len();
+                paragraph.emoji_ranges.push(gstart..gstart + len);
+                emoji_rest = len - 1;
                 crate::emoji::advance(format.font_id.size)
             };
             push_gap(font, paragraph, section_index, chr, advance_width, line_height, pixels_per_point);
@@ -512,11 +521,35 @@ fn resolve_bidi_levels(fonts: &mut FontsImpl, job: &LayoutJob, paragraph: &mut P
         return;
     }
     // The controls around mentions and the neutral objects in place of
-    // pictures are only for bidi. Keep the original text and cursor indices.
+    // pictures/native emojis are only for bidi. Keep the original text and
+    // cursor indices.
     let mut text = String::new();
     let mut bytes = Vec::with_capacity(paragraph.glyphs.len());
     let mut isolated = None;
-    for glyph in &paragraph.glyphs {
+    let mut next_emoji = 0usize;
+    let mut i = 0usize;
+    while i < paragraph.glyphs.len() {
+        while next_emoji < paragraph.emoji_ranges.len() && paragraph.emoji_ranges[next_emoji].end <= i {
+            next_emoji += 1;
+        }
+        if job.bidi != BidiMode::LeftToRight {
+            if let Some(range) = paragraph.emoji_ranges.get(next_emoji) {
+                if range.start == i {
+                    if isolated.is_some() {
+                        text.push('\u{2069}');
+                        isolated = None;
+                    }
+                    let byte = text.len();
+                    text.push('\u{FFFC}');
+                    let end = range.end.min(paragraph.glyphs.len());
+                    bytes.extend(std::iter::repeat_n(byte, end - i));
+                    i = end;
+                    next_emoji += 1;
+                    continue;
+                }
+            }
+        }
+        let glyph = &paragraph.glyphs[i];
         let format = &job.sections[glyph.section_index as usize].format;
         let next = format.isolate.then_some(glyph.section_index);
         if next != isolated {
@@ -530,6 +563,7 @@ fn resolve_bidi_levels(fonts: &mut FontsImpl, job: &LayoutJob, paragraph: &mut P
         }
         bytes.push(text.len());
         text.push(if job.bidi != BidiMode::LeftToRight && format.picture > 0.0 { '\u{FFFC}' } else { glyph.chr });
+        i += 1;
     }
     if isolated.is_some() {
         text.push('\u{2069}');

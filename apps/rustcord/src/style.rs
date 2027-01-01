@@ -1576,6 +1576,15 @@ const SYSTEM_FALLBACKS: &[(&str, &str, bool)] = if cfg!(windows) {
         ("noto-bengali-arch", "/usr/share/fonts/noto/NotoSansBengali-Regular.ttf", false),
         ("noto-bengali-fedora", "/usr/share/fonts/google-noto/NotoSansBengali-Regular.ttf", false),
         ("noto-bengali-fedora-vf", "/usr/share/fonts/google-noto-vf/NotoSansBengali[wght].ttf", false),
+        // Arabic and Hebrew (explicitly before DejaVu for crisp shaping on Arch/CachyOS, Debian, Fedora).
+        ("noto-arabic", "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf", true),
+        ("noto-arabic-arch", "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf", true),
+        ("noto-arabic-fedora", "/usr/share/fonts/google-noto/NotoSansArabic-Regular.ttf", true),
+        ("noto-arabic-fedora-vf", "/usr/share/fonts/google-noto-vf/NotoSansArabic[wght].ttf", true),
+        ("noto-hebrew", "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf", true),
+        ("noto-hebrew-arch", "/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf", true),
+        ("noto-hebrew-fedora", "/usr/share/fonts/google-noto/NotoSansHebrew-Regular.ttf", true),
+        ("noto-hebrew-fedora-vf", "/usr/share/fonts/google-noto-vf/NotoSansHebrew[wght].ttf", true),
     ]
 } else if cfg!(target_os = "macos") {
     // The fonts every Mac has. Symbols, Chinese and Japanese (Hiragino Sans GB
@@ -1585,6 +1594,8 @@ const SYSTEM_FALLBACKS: &[(&str, &str, bool)] = if cfg!(windows) {
         ("apple-symbols", "/System/Library/Fonts/Apple Symbols.ttf", false),
         ("hiragino-sans-gb", "/System/Library/Fonts/Hiragino Sans GB.ttc", false),
         ("apple-sd-gothic-neo", "/System/Library/Fonts/AppleSDGothicNeo.ttc", false),
+        ("geeza-pro", "/System/Library/Fonts/GeezaPro.ttc", true),
+        ("arial-hebrew", "/System/Library/Fonts/Supplemental/ArialHB.ttc", true),
         // Thai: among the supplemental fonts on current macOS (#566), next to
         // the others on some older ones.
         ("thonburi", "/System/Library/Fonts/Supplemental/Thonburi.ttc", false),
@@ -1716,6 +1727,9 @@ fn font_definitions(theme: &ThemeFont, language: Option<Cjk>) -> FontDefinitions
         }
         if key.starts_with("noto-math") {
             data = data.only(math_letters);
+        }
+        if key.starts_with("noto-arabic") || key.starts_with("noto-hebrew") || key == "geeza-pro" || key == "arial-hebrew" {
+            data = data.only(hebrew_or_arabic);
         }
         fonts.font_data.insert(key.to_string(), data);
         let family = fonts.families.entry(FontFamily::Proportional).or_default();
@@ -2035,9 +2049,8 @@ fn thai(c: char) -> bool {
 }
 
 /// Hebrew and Arabic letters, marks, digits and presentation forms.
-#[cfg(any(windows, target_os = "macos"))]
 fn hebrew_or_arabic(c: char) -> bool {
-    matches!(c as u32, 0x0590..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFE)
+    matches!(c as u32, 0x0590..=0x06FF | 0x0750..=0x077F | 0x0870..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFE)
 }
 
 /// Mathematical Alphanumeric Symbols (bold, italic, script… letters), and
@@ -3198,6 +3211,46 @@ mod tests {
             let expected = chrome + wider;
             assert!((left(c) - expected).abs() < 2.5, "{c:?} at {} (Chrome {expected})", left(c));
         }
+    }
+
+    /// With `BidiMode::Start`, an Arabic-first mixed line resolves to an RTL
+    /// paragraph, placing Arabic on the right, Latin to its left, trailing
+    /// punctuation/whitespace at the left edge, and keeping Arabic joining
+    /// across style changes next to a picture placeholder.
+    #[cfg(windows)]
+    #[test]
+    fn mixed_arabic_start_direction_and_l1() {
+        let ctx = eframe::egui::Context::default();
+        super::install_fonts(&ctx);
+        let _ = ctx.run(Default::default(), |_| {});
+        let format = TextFormat { font_id: FontId::proportional(16.0), ..Default::default() };
+
+        let text = "\u{645}\u{631}\u{62d}\u{628}\u{627} world? ";
+        let mut job = LayoutJob::single_section(text.into(), format.clone());
+        job.bidi = eframe::egui::epaint::text::BidiMode::Start;
+        let galley = ctx.fonts(|f| f.layout_job(job));
+        let row = &galley.rows[0];
+        let x = |c: char| row.glyphs[text.chars().position(|ch| ch == c).unwrap()].pos.x;
+        assert!(row.paragraph_rtl, "Arabic-first line should resolve paragraph_rtl");
+        assert!(x('\u{645}') > x('w'), "Arabic should sit right of Latin: {:?}", row.glyphs.iter().map(|g| (g.chr, g.pos.x, g.bidi_level)).collect::<Vec<_>>());
+        assert!(x('?') < x('w'), "Trailing '?' in RTL paragraph should sit left of Latin: {:?}", row.glyphs.iter().map(|g| (g.chr, g.pos.x, g.bidi_level)).collect::<Vec<_>>());
+        let trailing = row.glyphs.last().unwrap();
+        assert!(trailing.chr.is_whitespace());
+        assert_eq!(trailing.bidi_level, 1);
+
+        let mut pic_job = LayoutJob::default();
+        pic_job.bidi = eframe::egui::epaint::text::BidiMode::Start;
+        pic_job.append("\u{633}\u{644}", 0.0, format.clone());
+        pic_job.append("\u{627}\u{645}", 0.0, TextFormat::simple(super::bold_font(16.0), eframe::egui::Color32::WHITE));
+        pic_job.append(" ", 0.0, format.clone());
+        pic_job.append("\u{FFFC}", 0.0, TextFormat { picture: 20.0, ..format.clone() });
+        pic_job.append(" hi", 0.0, format);
+        let pg = ctx.fonts(|f| f.layout_job(pic_job));
+        let prow = &pg.rows[0];
+        let ar_x = prow.glyphs[0].pos.x;
+        let pic_x = prow.glyphs.iter().find(|g| g.chr == '\u{FFFC}').unwrap().pos.x;
+        let hi_x = prow.glyphs.iter().find(|g| g.chr == 'h').unwrap().pos.x;
+        assert!(ar_x > pic_x && pic_x > hi_x, "Expected Arabic > emoji > Latin in RTL line: ar={ar_x} pic={pic_x} hi={hi_x}");
     }
 
     /// Brackets inside right-to-left text are drawn mirrored, as in a browser:
