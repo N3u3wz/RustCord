@@ -938,6 +938,120 @@ struct Speakers {
     played: rtrb::Consumer<Frame>,
     id: Option<String>,
 }
+
+/// Dedicated secondary output stream for watched Go Live streams when
+/// `AudioSettings::stream_output_device` differs from `output_device`.
+/// Lazily opens when needed and returns `false` if unavailable so callers
+/// fall back cleanly to the main call speakers.
+pub(crate) struct StreamOutput {
+    revision: u64,
+    wanted: Option<String>,
+    opened: Option<(Speakers, Arc<Gate>)>,
+    failed_for: Option<(u64, Option<String>)>,
+}
+
+impl Default for StreamOutput {
+    fn default() -> Self {
+        Self {
+            revision: u64::MAX,
+            wanted: None,
+            opened: None,
+            failed_for: None,
+        }
+    }
+}
+
+impl StreamOutput {
+    pub fn push(&mut self, mut frame: Stereo) -> bool {
+        let rev = crate::settings::device_revision();
+        let wanted = crate::settings::wanted_stream_output();
+        if wanted.is_none() || wanted == crate::settings::wanted_devices().1 {
+            self.opened = None;
+            self.wanted = None;
+            return false;
+        }
+        if self.revision != rev || self.wanted != wanted {
+            self.revision = rev;
+            self.wanted = wanted.clone();
+            self.opened = None;
+            self.failed_for = None;
+        }
+        if self.opened.is_none() {
+            if self.failed_for.as_ref().is_some_and(|(r, w)| *r == rev && *w == wanted) {
+                return false;
+            }
+            let host = cpal::default_host();
+            let Some(dev) = wanted.as_deref().and_then(|id| chosen_device(&host, id, false)) else {
+                self.failed_for = Some((rev, wanted));
+                return false;
+            };
+            let gate = Arc::new(Gate::default());
+            gate.ready.store(true, Ordering::Release);
+            match build_output(&dev, &gate, 1, 0) {
+                Ok(speakers) => {
+                    if speakers.stream.play().is_err() {
+                        self.failed_for = Some((rev, wanted));
+                        return false;
+                    }
+                    log::info!("voice audio: routed watched streams to separate output device");
+                    self.opened = Some((speakers, gate));
+                }
+                Err(why) => {
+                    log::warn!("voice audio: separate stream output failed ({why}); falling back to call speakers");
+                    self.failed_for = Some((rev, wanted));
+                    return false;
+                }
+            }
+        }
+        let Some((speakers, gate)) = self.opened.as_mut() else {
+            return false;
+        };
+        if gate.failed_revision.load(Ordering::Acquire) != 0 {
+            self.opened = None;
+            self.failed_for = Some((rev, wanted));
+            return false;
+        }
+        let speaker = crate::settings::output_gain();
+        crate::settings::scale(frame.as_flattened_mut(), speaker);
+        if crate::volume_limit() > 200 {
+            for sample in frame.as_flattened_mut() {
+                *sample = crate::limiter::soft(*sample);
+            }
+        }
+        let _ = speakers.output.push(frame);
+        true
+    }
+}
+
+/// Play a short two-note test chime on the configured `stream_output_device`.
+/// Returns `false` if no separate stream output device is configured.
+pub fn test_stream_output() -> bool {
+    let wanted = crate::settings::wanted_stream_output();
+    if wanted.is_none() || wanted == crate::settings::wanted_devices().1 {
+        return false;
+    }
+    let spawned = std::thread::Builder::new().name("rustcord-stream-output-test".into()).spawn(|| {
+        let mut out = StreamOutput::default();
+        let sample_rate = 48_000.0f32;
+        for n in 0..40usize {
+            let start = n as f32 * 0.02;
+            let mut frame = [[0.0f32; 2]; 960];
+            for (i, sample) in frame.iter_mut().enumerate() {
+                let t = start + i as f32 / sample_rate;
+                let fade = (t / 0.02).clamp(0.0, 1.0).min(((0.8 - t) / 0.08).clamp(0.0, 1.0));
+                let frequency = if t < 0.4 { 660.0 } else { 880.0 };
+                let value = (t * frequency * std::f32::consts::TAU).sin() * 0.22 * fade;
+                *sample = [value, value];
+            }
+            if !out.push(frame) && n == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(140));
+    });
+    spawned.is_ok()
+}
 /// Build (not start) a speaker stream fed from fresh rings, in the first of the device's
 /// `output_configs` that opens. The first `skip` of them, which opened and then didn't
 /// play, are tried after the others (over and over: a device can also be busy for a while).

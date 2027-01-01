@@ -2349,6 +2349,13 @@ impl RustCord {
             }
         }
         let mut apps_choice: Option<Option<Vec<String>>> = None;
+        let mut stream_device_pick: Option<(bool, Option<String>, Option<String>)> = None;
+        self.voice_ui.want_devices(ctx);
+        let stream_in_label = self.voice_ui.stream_device_label(true);
+        let stream_in_choices = self.voice_ui.stream_device_choices(true);
+        let stream_out_label = self.voice_ui.stream_device_label(false);
+        let stream_out_choices = self.voice_ui.stream_device_choices(false);
+        let devices_loading = self.voice_ui.devices.is_none();
         while let Ok(msg) = pk.rx.try_recv() {
             match msg {
                 PickerMsg::Sources(s) => pk.sources = Some(s),
@@ -2453,6 +2460,48 @@ impl RustCord {
                                 let text = RichText::new(crate::i18n::tr("Your desktop asks which screen or window to share.")).size(14.0).color(t.text_muted);
                                 ui.vertical_centered(|ui| ui.label(text));
                                 ui.add_space(16.0);
+                            }
+                            if pk.tab == ShareTab::Devices {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(24.0);
+                                    let field_w = ((width - 64.0) / 2.0).max(160.0);
+                                    ui.vertical(|ui| {
+                                        ui.set_width(field_w);
+                                        ui.label(RichText::new(crate::i18n::tr("Audio Input")).font(medium(12.0)).color(t.text_muted));
+                                        crate::ui::select::Select::from_id_salt("share_device_audio_in")
+                                            .width(field_w)
+                                            .selected_text(stream_in_label.clone())
+                                            .show_ui(ui, |ui| {
+                                                for c in &stream_in_choices {
+                                                    if crate::ui::select::option(ui, c.selected, c.label.clone()).clicked() && !c.selected {
+                                                        stream_device_pick = Some((true, c.id.clone(), c.name.clone()));
+                                                    }
+                                                }
+                                                if devices_loading {
+                                                    crate::ui::select::note(ui, "Looking for devices…");
+                                                }
+                                            });
+                                    });
+                                    ui.add_space(16.0);
+                                    ui.vertical(|ui| {
+                                        ui.set_width(field_w);
+                                        ui.label(RichText::new(crate::i18n::tr("Stream Output")).font(medium(12.0)).color(t.text_muted));
+                                        crate::ui::select::Select::from_id_salt("share_device_audio_out")
+                                            .width(field_w)
+                                            .selected_text(stream_out_label.clone())
+                                            .show_ui(ui, |ui| {
+                                                for c in &stream_out_choices {
+                                                    if crate::ui::select::option(ui, c.selected, c.label.clone()).clicked() && !c.selected {
+                                                        stream_device_pick = Some((false, c.id.clone(), c.name.clone()));
+                                                    }
+                                                }
+                                                if devices_loading {
+                                                    crate::ui::select::note(ui, "Looking for devices…");
+                                                }
+                                            });
+                                    });
+                                });
+                                ui.add_space(12.0);
                             }
                             let shown = match (pk.tab, &pk.devices, &pk.sources) {
                                 (ShareTab::Devices, None, _) | (ShareTab::Applications | ShareTab::Screens, _, None) => {
@@ -2719,6 +2768,9 @@ impl RustCord {
         if let Some(apps) = apps_choice {
             voice::set_stream_audio_apps(apps.clone());
             pk.audio_apps = apps;
+        }
+        if let Some((input, id, name)) = stream_device_pick {
+            self.voice_ui.choose_stream_device(input, id, name);
         }
         let chosen = (preset, custom.max_height, custom.fps, mute);
         let prefs = &mut self.voice_ui.prefs;

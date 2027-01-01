@@ -69,6 +69,8 @@ pub enum Sub {
     MoveTo,
     /// Your stream's frame rate and resolution.
     StreamQuality,
+    /// Separate output device for watched streams.
+    StreamOutputDevice,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -85,6 +87,7 @@ pub struct VoiceMenu {
 /// What a click in the menu asks for (applied after drawing).
 enum Act {
     PickDevice { input: bool, id: Option<String>, name: Option<String> },
+    PickStreamOutput { id: Option<String>, name: Option<String> },
     InputProfile(InputProfile),
     InputVolume(f32, bool),
     OutputVolume(f32, bool),
@@ -616,7 +619,11 @@ impl RustCord {
                                 sub(ui, Sub::OutputDevice, "Output Device", &out_sub);
                             }
                         }
-                        VoiceMenuKind::Output => sub(ui, Sub::OutputDevice, "Output Device", &out_sub),
+                        VoiceMenuKind::Output => {
+                            sub(ui, Sub::OutputDevice, "Output Device", &out_sub);
+                            let stream_out_sub = self.voice_ui.stream_device_label(false);
+                            sub(ui, Sub::StreamOutputDevice, "Stream Output Device", &stream_out_sub);
+                        }
                         VoiceMenuKind::Notify(_) => {
                             if let Some((ch, muted, _)) = notify_state {
                                 if muted {
@@ -754,6 +761,9 @@ impl RustCord {
                                     acts.push(Act::AttenuationStrength(strength, done));
                                 }
                             }
+                            separator(ui, &t);
+                            let stream_out_sub = self.voice_ui.stream_device_label(false);
+                            sub(ui, Sub::StreamOutputDevice, "Stream Output Device", &stream_out_sub);
                             separator(ui, &t);
                             if item_row(ui, &t, None, if fullscreen { "Exit Full Screen" } else { "Full Screen" }, false).clicked() {
                                 acts.push(Act::StreamFullscreen(streamer));
@@ -952,6 +962,7 @@ impl RustCord {
             let choices = match which {
                 Sub::InputDevice => Some(self.voice_ui.device_choices(true)),
                 Sub::OutputDevice => Some(self.voice_ui.device_choices(false)),
+                Sub::StreamOutputDevice => Some(self.voice_ui.stream_device_choices(false)),
                 Sub::InputProfile | Sub::MuteFor | Sub::MoveTo | Sub::StreamQuality => None,
             };
             let loading = self.voice_ui.devices.is_none();
@@ -973,9 +984,19 @@ impl RustCord {
                     match &choices {
                         Some(list) => {
                             for c in list {
-                                let row = if c.id.is_none() { radio_row_sub(ui, &t, default_label, default_sub, c.selected) } else { radio_row(ui, &t, &c.label, c.selected) };
+                                let row = if which == Sub::StreamOutputDevice {
+                                    radio_row(ui, &t, &c.label, c.selected)
+                                } else if c.id.is_none() {
+                                    radio_row_sub(ui, &t, default_label, default_sub, c.selected)
+                                } else {
+                                    radio_row(ui, &t, &c.label, c.selected)
+                                };
                                 if row.clicked() {
-                                    acts.push(Act::PickDevice { input: which == Sub::InputDevice, id: c.id.clone(), name: c.name.clone() });
+                                    if which == Sub::StreamOutputDevice {
+                                        acts.push(Act::PickStreamOutput { id: c.id.clone(), name: c.name.clone() });
+                                    } else {
+                                        acts.push(Act::PickDevice { input: which == Sub::InputDevice, id: c.id.clone(), name: c.name.clone() });
+                                    }
                                 }
                             }
                             if loading {
@@ -1056,6 +1077,10 @@ impl RustCord {
             match act {
                 Act::PickDevice { input, id, name } => {
                     self.voice_ui.choose_device(input, id, name);
+                    close = true;
+                }
+                Act::PickStreamOutput { id, name } => {
+                    self.voice_ui.choose_stream_device(false, id, name);
                     close = true;
                 }
                 Act::InputProfile(pick) => {

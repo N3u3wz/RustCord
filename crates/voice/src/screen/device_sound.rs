@@ -21,6 +21,8 @@ use tokio::sync::mpsc::Sender;
 const CHUNK: usize = 960 * 2;
 /// How often a sound input that was lost is looked for again.
 const RETRY: Duration = Duration::from_secs(2);
+/// How often the thread checks whether the chosen stream input changed.
+const POLL: Duration = Duration::from_millis(250);
 
 /// A running capture. Dropping it stops it.
 pub(super) struct DeviceSound {
@@ -77,13 +79,27 @@ impl DeviceSound {
                 };
                 let _ = opened_send.send(Ok(()));
                 // Until the share is over (the other end goes with it). The input can go and
-                // come back meanwhile, as when what a card records changes its format.
-                while stopped.recv_timeout(RETRY) == Err(mpsc::RecvTimeoutError::Timeout) {
+                // come back meanwhile, as when what a card records changes its format, or
+                // the chosen Stream Audio Input changes in the settings.
+                let mut revision = crate::settings::device_revision();
+                let mut retry_at = std::time::Instant::now() + RETRY;
+                loop {
+                    match stopped.recv_timeout(POLL) {
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        _ => break,
+                    }
+                    let current = crate::settings::device_revision();
+                    if current != revision {
+                        revision = current;
+                        stream = None;
+                        retry_at = std::time::Instant::now();
+                    }
                     if share.lost.load(Ordering::Acquire) {
                         stream = None;
                     }
-                    if stream.is_none() {
+                    if stream.is_none() && std::time::Instant::now() >= retry_at {
                         stream = open(id, &share, &used).ok();
+                        retry_at = std::time::Instant::now() + RETRY;
                     }
                 }
                 drop(stream);
@@ -113,9 +129,14 @@ impl Drop for DeviceSound {
 
 fn open(id: u64, share: &Share, used: &crate::call_microphone::Input) -> Result<cpal::Stream, &'static str> {
     let host = cpal::default_host();
-    let input = input_of(&host, id).ok_or("the device has no sound input of its own")?;
+    let manual = crate::settings::wanted_stream_input();
+    let manual_device = manual.as_deref().and_then(|chosen| crate::audio::chosen_device(&host, chosen, true));
+    let manual_picked = manual_device.is_some();
+    let input = manual_device
+        .or_else(|| input_of(&host, id))
+        .ok_or("the device has no sound input of its own")?;
     used.uses(input.id().ok().map(|id| id.to_string()).as_deref());
-    if crate::call_microphone::is_shared() || is_call_microphone(&host, &input) {
+    if !manual_picked && (crate::call_microphone::is_shared() || is_call_microphone(&host, &input)) {
         // (A webcam's: your voice is in the call already, and would be heard twice.)
         return Err("its sound input is the microphone of the call");
     }

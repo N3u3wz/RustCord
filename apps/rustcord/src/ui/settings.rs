@@ -615,7 +615,7 @@ const ANY_SHORTCUT: &str = "Press a key, or two together, with or without Shift,
 const SYSTEM_SECTIONS: &[&str] = &["General", "Window Layouts", "Backup", "Game Mode", "Custom Keybinds", "Default Keybinds"];
 
 /// Voice & Video's sections.
-const VOICE_SECTIONS: &[&str] = &["Voice", "Camera", "Streaming", "Sounds", "Audio Mixer", "Soundboard", "Advanced"];
+const VOICE_SECTIONS: &[&str] = &["Voice", "Camera", "Streaming", "Streaming Devices", "Sounds", "Audio Mixer", "Soundboard", "Advanced"];
 
 /// The sidebar, as Discord's (2026): group, pages, each page's sections.
 const NAV: &[(&str, &[Page])] = &[
@@ -691,9 +691,10 @@ const SINGLE: &[(SettingsTab, usize, &[&str])] = &[
     (SettingsTab::VoiceVideo, 0, &["Noise Suppression", "Echo Cancellation", "Automatic Gain Control", "Input Mode", "Push to Talk Release Delay", "Speaking Ring", "Show who is in your call"]),
     (SettingsTab::VoiceVideo, 1, &["Always preview video", "Mirror my own camera"]),
     (SettingsTab::VoiceVideo, 2, &["Show Stream Previews", "Stream Info Overlay", "Click for Grid View", "Double-Click for Full Screen", "Switch Voice Channel Warning"]),
-    (SettingsTab::VoiceVideo, 3, &["Voice chimes"]),
-    (SettingsTab::VoiceVideo, 5, &["Your Own Entrance Sound"]),
-    (SettingsTab::VoiceVideo, 6, &["Leave calls when alone", "Debug logging"]),
+    (SettingsTab::VoiceVideo, 3, &["Stream Output Device", "Stream Audio Input", "Streaming Devices"]),
+    (SettingsTab::VoiceVideo, 4, &["Voice chimes"]),
+    (SettingsTab::VoiceVideo, 6, &["Your Own Entrance Sound"]),
+    (SettingsTab::VoiceVideo, 7, &["Leave calls when alone", "Debug logging"]),
     (SettingsTab::Appearance, 0, &["Same as Device Theme", "Default Themes", "Colour Themes", "Accent Colour", "Single Colours", "Font"]),
     (SettingsTab::Appearance, 0, &["Background Picture", "Share Your Look", "Zoom Level", "Emoji Style", "Window Transparency"]),
     (SettingsTab::Appearance, 0, &["Profile Banners", "Avatar Decorations", "Nameplates", "Profile Effects", "Profile Frames"]),
@@ -4538,6 +4539,95 @@ impl RustCord {
         }
     }
 
+    /// Voice & Video → Streaming Devices: separate output device for watched
+    /// streams (with test chime), manual audio input override for capture
+    /// cards/cameras, detected video devices, and an active routing summary.
+    fn streaming_devices_settings(&mut self, ui: &mut Ui, t: &Theme) {
+        self.voice_ui.want_devices(ui.ctx());
+        let gap = 24.0;
+        let two = (ui.available_width() - gap) / 2.0 >= 180.0;
+        let col = if two { (ui.available_width() - gap) / 2.0 } else { ui.available_width() };
+        let mut picked: Option<(bool, Option<String>, Option<String>)> = None;
+
+        let mut draw_picker = |ui: &mut Ui, input: bool| {
+            ui.vertical(|ui| {
+                ui.set_width(col);
+                field_label(ui, t, if input { "Stream Audio Input" } else { "Stream Output Device" });
+                let label = self.voice_ui.stream_device_label(input);
+                let choices = self.voice_ui.stream_device_choices(input);
+                crate::ui::select::Select::from_id_salt(("stream_audio_device", input))
+                    .width(col)
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        for c in choices {
+                            if crate::ui::select::option(ui, c.selected, c.label).clicked() && !c.selected {
+                                picked = Some((input, c.id, c.name));
+                            }
+                        }
+                        if self.voice_ui.devices.is_none() {
+                            crate::ui::select::note(ui, "Looking for devices…");
+                        }
+                    });
+                ui.add_space(6.0);
+                note(
+                    ui,
+                    t,
+                    if input {
+                        "Audio input used when sharing a capture card or camera from Go Live → Devices. Leave on Automatic to match the device."
+                    } else {
+                        "Speakers or virtual output that receives watched Go Live streams separately from call voices."
+                    },
+                );
+                if !input {
+                    ui.add_space(6.0);
+                    let separate = self.voice_ui.prefs.stream_output_device.is_some()
+                        && self.voice_ui.prefs.stream_output_device != self.voice_ui.prefs.output_device;
+                    let test_btn = ui.add_enabled(separate, egui::Button::new(crate::i18n::tr("Test Stream Output")));
+                    if test_btn.on_hover_text(crate::i18n::tr("Play a short two-note chime on the selected stream output device")).clicked() {
+                        let _ = voice::test_stream_output();
+                    }
+                }
+            });
+        };
+
+        if two {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                draw_picker(ui, false);
+                draw_picker(ui, true);
+            });
+        } else {
+            draw_picker(ui, false);
+            ui.add_space(16.0);
+            draw_picker(ui, true);
+        }
+
+        if let Some((input, id, name)) = picked {
+            self.voice_ui.choose_stream_device(input, id, name);
+        }
+
+        ui.add_space(12.0);
+        Frame::none()
+            .fill(t.bg_secondary)
+            .rounding(8.0)
+            .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(crate::i18n::tr("Active Stream Audio Routing")).font(crate::style::medium(13.0)).color(t.header_primary));
+                ui.add_space(6.0);
+                for (k, v) in [
+                    ("Voice Call Output", self.voice_ui.device_label(false)),
+                    ("Watched Streams Output", self.voice_ui.stream_device_label(false)),
+                    ("Device Share Audio Input", self.voice_ui.stream_device_label(true)),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{}:", crate::i18n::tr(k))).size(13.0).color(t.text_muted));
+                        ui.label(RichText::new(v).size(13.0).color(t.text_normal));
+                    });
+                }
+            });
+    }
+
     /// Voice & Video, like Discord's but only what matters: microphone and
     /// speaker (System Default follows Windows), their volumes, a mic test and
     /// the input profile. Everything applies to a call in progress at once.
@@ -4782,7 +4872,10 @@ impl RustCord {
             self.voice_ui.changed();
         }
 
-        section(ui, t, 3, "Sounds");
+        section(ui, t, 3, "Streaming Devices");
+        self.streaming_devices_settings(ui, t);
+
+        section(ui, t, 4, "Sounds");
         if let Some(on) = toggle_row(ui, t, "Voice chimes", "A short chime when you mute, unmute, deafen, undeafen, join or leave a call, and when someone joins or leaves yours", self.voice_ui.prefs.sounds) {
             self.voice_ui.set_sounds(on);
             if on {
@@ -4845,14 +4938,14 @@ impl RustCord {
             ui.data_mut(|d| d.insert_temp(jump_id(), 1usize));
         }
 
-        section(ui, t, 4, "Audio Mixer");
+        section(ui, t, 5, "Audio Mixer");
         self.audio_mixer(ui, t);
 
-        section(ui, t, 5, "Soundboard");
+        section(ui, t, 6, "Soundboard");
         self.entrance_sounds_setting(ui, t);
         self.join_sound_ui(ui, t);
 
-        section(ui, t, 6, "Advanced");
+        section(ui, t, 7, "Advanced");
         if let Some(on) = toggle_row(ui, t, "Leave calls when alone", "Disconnect after 5 minutes alone in a one-to-one DM call.", self.voice_ui.prefs.leave_when_alone) {
             self.voice_ui.prefs.leave_when_alone = on;
             self.voice_ui.changed();
