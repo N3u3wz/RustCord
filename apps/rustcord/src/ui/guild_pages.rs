@@ -476,6 +476,14 @@ pub struct MembersPage {
     retries: u8,
     /// Showing members RustCord already knew (member search failed).
     pub fallback: bool,
+    /// Pending Members / Applicants tab state.
+    pub tab_pending: bool,
+    pub applicant_status: &'static str,
+    pub applicant_search: String,
+    pub applicant_loading: bool,
+    pub applicant_error: Option<String>,
+    pub applicant_seq: u64,
+    pub applicant_reject: Option<(Id, String)>,
 }
 
 impl MembersPage {
@@ -499,6 +507,13 @@ impl MembersPage {
             retry_at: None,
             retries: 0,
             fallback: false,
+            tab_pending: false,
+            applicant_status: "SUBMITTED",
+            applicant_search: String::new(),
+            applicant_loading: false,
+            applicant_error: None,
+            applicant_seq: 0,
+            applicant_reject: None,
         }
     }
 }
@@ -512,6 +527,8 @@ pub struct MemberRow {
     pub invite: Option<String>,
     /// Discord's join source type (bot, discovery, invite, vanity URL…).
     pub source: Option<u64>,
+    /// Still needs to complete membership screening / rules.
+    pub pending: bool,
 }
 
 /// A scheduled event, as the Events popup shows it.
@@ -1280,6 +1297,7 @@ fn parse_member_rows(v: &Value) -> Vec<MemberRow> {
                 joined: mem["joined_at"].as_str().and_then(parse_time),
                 invite: m["source_invite_code"].as_str().filter(|s| !s.is_empty()).map(String::from),
                 source: m["join_source_type"].as_u64(),
+                pending: mem["pending"].as_bool().unwrap_or(false),
             })
         })
         .collect()
@@ -1616,8 +1634,12 @@ impl RustCord {
         if shop && header_row(ui, t, Some(icon::SHOP), "Server Shop", shown == Some(GuildPage::Shop)).clicked() {
             open = Some(Some(GuildPage::Shop));
         }
-        if members && header_row(ui, t, Some(icon::PEOPLE), "Members", shown == Some(GuildPage::Members)).clicked() {
-            open = Some(Some(GuildPage::Members));
+        if members {
+            let pending_n = self.store.pending_applicant_count(gid);
+            let label = if pending_n > 0 { format!("Members ({pending_n})") } else { "Members".to_string() };
+            if header_row(ui, t, Some(icon::PEOPLE), &label, shown == Some(GuildPage::Members)).clicked() {
+                open = Some(Some(GuildPage::Members));
+            }
         }
         if header_row(ui, t, Some(icon::BOOST), "Server Boosts", shown == Some(GuildPage::Boosts)).clicked() {
             open = Some(Some(GuildPage::Boosts));
@@ -1747,7 +1769,7 @@ impl RustCord {
                     .filter(|((g, _), _)| *g == gid)
                     .filter_map(|((_, u), info)| {
                         let user = self.store.users.get(u)?.clone();
-                        Some(MemberRow { user, nick: info.nick.clone(), roles: info.roles.clone(), joined: None, invite: None, source: None })
+                        Some(MemberRow { user, nick: info.nick.clone(), roles: info.roles.clone(), joined: None, invite: None, source: None, pending: info.pending })
                     })
                     .filter(|r| {
                         q.is_empty()
@@ -1770,6 +1792,282 @@ impl RustCord {
         }
     }
 
+    // ---- Pending Members / Applicants -------------------------------------
+
+    fn applicants_fetch(&mut self, gid: Id) {
+        let Some(m) = self.guild_pages.members.as_mut() else { return };
+        m.applicant_seq += 1;
+        let tag = format!("gp:applicants:{}", m.applicant_seq);
+        let status = m.applicant_status;
+        m.applicant_loading = true;
+        m.applicant_error = None;
+        let path = format!("/guilds/{gid}/requests?status={status}&limit=50");
+        self.api_results.retain(|k, _| !k.starts_with("gp:applicants:") || *k == tag);
+        self.api(&tag, Method::GET, path, None);
+    }
+
+    fn applicants_poll(&mut self) {
+        let Some((gid, seq, status)) = self.guild_pages.members.as_ref().map(|m| (m.guild, m.applicant_seq, m.applicant_status)) else { return };
+        let current = format!("gp:applicants:{seq}");
+        if let Some(res) = self.api_take(&current) {
+            match res {
+                Ok(v) => {
+                    let bucket = self.store.guild_applicants.entry(gid).or_default();
+                    bucket.items.clear();
+                    for item in v["guild_join_requests"].as_array().into_iter().flatten() {
+                        if let Some(app) = crate::store::Applicant::from_value(item) {
+                            bucket.items.push(app);
+                        }
+                    }
+                    bucket.total = v["total"].as_u64().or_else(|| Some(bucket.items.len() as u64));
+                    bucket.fetched_status = Some(status.to_string());
+                    if let Some(m) = self.guild_pages.members.as_mut() {
+                        m.applicant_loading = false;
+                        m.applicant_error = None;
+                    }
+                }
+                Err(e) => {
+                    if let Some(m) = self.guild_pages.members.as_mut() {
+                        m.applicant_loading = false;
+                        m.applicant_error = Some(e);
+                    }
+                }
+            }
+        }
+        // Poll interview DM creation responses.
+        if let Some(Ok(v)) = self.api_take("gp:applicant:interview") {
+            if let Some(ch) = Id::from_value(&v["interview_channel_id"]).or_else(|| Id::from_value(&v["id"])) {
+                self.current_guild = None;
+                self.friends_open = false;
+                self.select_channel(Some(ch));
+            }
+        }
+    }
+
+    fn applicants_tab_ui(&mut self, ui: &mut Ui, t: &Theme, gid: Id) {
+        let mut refetch = false;
+        let mut approve: Vec<Id> = Vec::new();
+        let mut reject: Option<(Id, String)> = None;
+        let mut interview: Option<Id> = None;
+
+        CentralPanel::default().frame(Frame::none().fill(t.page(t.bg_primary))).show_inside(ui, |ui| {
+            crate::ui::scroll::vertical().id_salt("gp_applicants_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                ui.add_space(16.0);
+                let pad = 24.0;
+                ui.horizontal(|ui| {
+                    ui.add_space(pad);
+                    let mut status_pick: Option<&'static str> = None;
+                    let cur = self.guild_pages.members.as_ref().map_or("SUBMITTED", |m| m.applicant_status);
+                    for (code, label) in [("SUBMITTED", "Pending"), ("APPROVED", "Approved"), ("REJECTED", "Rejected")] {
+                        if ui.selectable_label(cur == code, RichText::new(crate::i18n::tr(label)).font(bold_font(13.0))).clicked() && cur != code {
+                            status_pick = Some(code);
+                        }
+                    }
+                    if let Some(code) = status_pick {
+                        if let Some(m) = self.guild_pages.members.as_mut() {
+                            m.applicant_status = code;
+                        }
+                        refetch = true;
+                    }
+                    ui.add_space(12.0);
+                    if let Some(m) = self.guild_pages.members.as_mut() {
+                        ui.add(
+                            TextEdit::singleline(&mut m.applicant_search)
+                                .desired_width(220.0)
+                                .hint_text(RichText::new(crate::i18n::tr("Filter applicants…")).color(t.text_muted)),
+                        );
+                    }
+                    if ui.button(crate::i18n::tr("Refresh")).clicked() {
+                        refetch = true;
+                    }
+                    if cur == "SUBMITTED" {
+                        let submitted_ids: Vec<Id> = self
+                            .store
+                            .guild_applicants
+                            .get(&gid)
+                            .map(|b| b.items.iter().filter(|a| a.status == "SUBMITTED").map(|a| a.id).collect())
+                            .unwrap_or_default();
+                        if !submitted_ids.is_empty() && ui.button(format!("{} ({})", crate::i18n::tr("Approve All"), submitted_ids.len())).clicked() {
+                            approve.extend(submitted_ids);
+                        }
+                    }
+                });
+                ui.add_space(12.0);
+
+                let (loading, err, status, query, mut rejecting) = match self.guild_pages.members.as_mut() {
+                    Some(m) => (m.applicant_loading, m.applicant_error.clone(), m.applicant_status, m.applicant_search.trim().to_lowercase(), m.applicant_reject.clone()),
+                    None => return,
+                };
+                if loading {
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        ui.spinner();
+                        ui.label(RichText::new(crate::i18n::tr("Loading applications…")).color(t.text_muted));
+                    });
+                    return;
+                }
+                if let Some(e) = err {
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        ui.label(RichText::new(e).color(t.danger));
+                    });
+                    ui.add_space(8.0);
+                }
+
+                let now_ms = Utc::now().timestamp_millis();
+                let items: Vec<crate::store::Applicant> = self
+                    .store
+                    .guild_applicants
+                    .get(&gid)
+                    .map(|b| {
+                        b.items
+                            .iter()
+                            .filter(|a| a.status == status)
+                            .filter(|a| {
+                                if query.is_empty() {
+                                    return true;
+                                }
+                                let name = a.user.as_ref().map(|u| format!("{} {}", u.username, u.display_name()).to_lowercase()).unwrap_or_default();
+                                name.contains(&query)
+                                    || a.user_id.to_string().contains(&query)
+                                    || a.form_responses.iter().any(|(q, ans)| q.to_lowercase().contains(&query) || ans.to_lowercase().contains(&query))
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if items.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        ui.label(RichText::new(crate::i18n::tr("No applications found.")).color(t.text_muted));
+                    });
+                    return;
+                }
+
+                for app in items {
+                    let display = app.user.as_ref().map(|u| format!("{} (@{})", u.display_name(), u.username)).unwrap_or_else(|| app.user_id.to_string());
+                    let created_ms = ((app.user_id.0 >> 22) + 1_420_070_400_000) as i64;
+                    let age_days = ((now_ms - created_ms) / 86_400_000).max(0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        Frame::none()
+                            .fill(t.bg_secondary)
+                            .rounding(8.0)
+                            .stroke(Stroke::new(1.0_f32, t.border_subtle))
+                            .inner_margin(Margin::symmetric(14.0, 12.0))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - pad).max(260.0));
+                                ui.horizontal(|ui| {
+                                    if let Some(u) = &app.user {
+                                        let (av, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                                        paint_avatar(ui, av, Some(u.avatar_or_default(64)), u.display_name());
+                                        ui.add_space(8.0);
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(display).font(bold_font(14.0)).color(t.header_primary));
+                                            if age_days < 7 {
+                                                ui.label(RichText::new(format!("⚠ {}d old", age_days)).size(12.0).color(Color32::from_rgb(240, 178, 50)));
+                                            } else {
+                                                ui.label(RichText::new(format!("{}d old", age_days)).size(12.0).color(t.text_muted));
+                                            }
+                                        });
+                                        if let Some(ts) = &app.created_at {
+                                            ui.label(RichText::new(format!("Applied: {ts}")).size(12.0).color(t.text_muted));
+                                        }
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if app.status == "SUBMITTED" {
+                                            if ui.button(RichText::new(crate::i18n::tr("Reject")).color(t.danger)).clicked() {
+                                                rejecting = Some((app.id, String::new()));
+                                            }
+                                            if ui.button(RichText::new(crate::i18n::tr("Approve")).color(GREEN)).clicked() {
+                                                approve.push(app.id);
+                                            }
+                                        }
+                                        if ui.button(crate::i18n::tr("Interview")).clicked() {
+                                            interview = Some(app.id);
+                                        }
+                                    });
+                                });
+                                if !app.form_responses.is_empty() {
+                                    ui.add_space(8.0);
+                                    for (q, a) in &app.form_responses {
+                                        ui.label(RichText::new(q).font(bold_font(12.0)).color(t.text_muted));
+                                        ui.label(RichText::new(a).size(13.0).color(t.text_normal));
+                                        ui.add_space(4.0);
+                                    }
+                                }
+                                if let Some(reason) = &app.rejection_reason {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(format!("Rejection reason: {reason}")).size(12.0).color(t.danger));
+                                }
+                                if let Some((rid, reason)) = rejecting.as_mut() {
+                                    if *rid == app.id {
+                                        ui.add_space(8.0);
+                                        let mut confirm = false;
+                                        let mut cancel = false;
+                                        ui.horizontal(|ui| {
+                                            ui.add(TextEdit::singleline(reason).hint_text(crate::i18n::tr("Optional rejection reason…")).desired_width(240.0));
+                                            if ui.button(RichText::new(crate::i18n::tr("Confirm Reject")).color(t.danger)).clicked() {
+                                                confirm = true;
+                                            }
+                                            if ui.button(crate::i18n::tr("Cancel")).clicked() {
+                                                cancel = true;
+                                            }
+                                        });
+                                        if confirm {
+                                            reject = Some((*rid, reason.clone()));
+                                        }
+                                        if cancel {
+                                            rejecting = None;
+                                        }
+                                    }
+                                }
+                            });
+                    });
+                    ui.add_space(8.0);
+                }
+                if let Some(m) = self.guild_pages.members.as_mut() {
+                    m.applicant_reject = rejecting;
+                }
+            });
+        });
+
+        for id in approve {
+            let body = serde_json::json!({ "action": "APPROVED" });
+            self.api(&format!("gp:app:approve:{id}"), Method::PATCH, format!("/guilds/{gid}/requests/id/{id}"), Some(body));
+            if let Some(b) = self.store.guild_applicants.get_mut(&gid) {
+                if let Some(a) = b.items.iter_mut().find(|a| a.id == id) {
+                    a.status = "APPROVED".into();
+                }
+            }
+        }
+        if let Some((id, reason)) = reject {
+            let mut body = serde_json::json!({ "action": "REJECTED" });
+            if !reason.trim().is_empty() {
+                body["rejection_reason"] = serde_json::Value::String(reason.trim().to_string());
+            }
+            self.api(&format!("gp:app:reject:{id}"), Method::PATCH, format!("/guilds/{gid}/requests/id/{id}"), Some(body));
+            if let Some(b) = self.store.guild_applicants.get_mut(&gid) {
+                if let Some(a) = b.items.iter_mut().find(|a| a.id == id) {
+                    a.status = "REJECTED".into();
+                    a.rejection_reason = (!reason.trim().is_empty()).then(|| reason.trim().to_string());
+                }
+            }
+            if let Some(m) = self.guild_pages.members.as_mut() {
+                m.applicant_reject = None;
+            }
+        }
+        if let Some(id) = interview {
+            self.api("gp:applicant:interview", Method::POST, format!("/guilds/{gid}/requests/id/{id}/interview"), None);
+        }
+        if refetch {
+            self.applicants_fetch(gid);
+        }
+    }
+
     fn members_page_ui(&mut self, ui: &mut Ui, gid: Id) {
         let t = self.theme.clone();
         if self.guild_pages.members.as_ref().is_none_or(|m| m.guild != gid) {
@@ -1777,7 +2075,48 @@ impl RustCord {
             self.members_fetch(false);
         }
         self.members_poll(ui.ctx());
+        self.applicants_poll();
+        let can_manage_applicants = self.store.has_perm(gid, KICK_MEMBERS) || self.store.has_perm(gid, permissions::MANAGE_GUILD);
+        let pending_count = self.store.pending_applicant_count(gid);
         page_header(ui, &t, "gp_members_header", "Members", Some(icon::PEOPLE), |_| {});
+        if can_manage_applicants {
+            let mut switch_to: Option<bool> = None;
+            let on_pending = self.guild_pages.members.as_ref().is_some_and(|m| m.tab_pending);
+            egui::TopBottomPanel::top("gp_members_tabs")
+                .exact_height(40.0)
+                .show_separator_line(true)
+                .frame(Frame::none().fill(t.page(t.bg_primary)).inner_margin(Margin::symmetric(24.0, 6.0)))
+                .show_inside(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let members_btn = ui.selectable_label(!on_pending, RichText::new(crate::i18n::tr("Members")).font(bold_font(13.5)));
+                        if members_btn.clicked() && on_pending {
+                            switch_to = Some(false);
+                        }
+                        let plabel = if pending_count > 0 {
+                            format!("{} ({pending_count})", crate::i18n::tr("Pending"))
+                        } else {
+                            crate::i18n::tr("Pending").to_string()
+                        };
+                        let pending_btn = ui.selectable_label(on_pending, RichText::new(plabel).font(bold_font(13.5)));
+                        if pending_btn.clicked() && !on_pending {
+                            switch_to = Some(true);
+                        }
+                    });
+                });
+            if let Some(pending) = switch_to {
+                if let Some(m) = self.guild_pages.members.as_mut() {
+                    m.tab_pending = pending;
+                }
+                if pending {
+                    self.applicants_fetch(gid);
+                }
+            }
+            if self.guild_pages.members.as_ref().is_some_and(|m| m.tab_pending) {
+                self.applicants_tab_ui(ui, &t, gid);
+                return;
+            }
+        }
         // A member's Mod View, beside the table (Discord's sidebar).
         if self.mod_view_shown() {
             egui::SidePanel::right("gp_mod_view")
@@ -1939,7 +2278,7 @@ impl RustCord {
                                 }
                             }
                         }
-                        // Join method chip.
+                        // Join method chip (plus "Pending" pill when screening is incomplete).
                         if !m.fallback {
                             let (glyph, text) = join_method(row);
                             let cell = Rect::from_x_y_ranges(col(3)..=(col(4) - 8.0), r.y_range());
@@ -1952,6 +2291,19 @@ impl RustCord {
                                 cp.text(pos2(chip.left() + 14.0, cy), Align2::CENTER_CENTER, gl, icon_font(12.0), t.interactive_normal);
                             }
                             cp.galley(pos2(chip.left() + pad, cy - g.size().y / 2.0), g, t.text_normal);
+                            if row.pending {
+                                let pg = cp.layout_no_wrap(crate::i18n::tr("Pending").into(), bold_font(11.0), Color32::from_rgb(240, 178, 50));
+                                let pchip = Rect::from_min_size(pos2(chip.right() + 6.0, cy - 10.0), vec2(pg.size().x + 12.0, 20.0));
+                                cp.rect(pchip, 10.0, Color32::from_rgba_unmultiplied(240, 178, 50, 36), Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(240, 178, 50, 110)));
+                                cp.galley(pos2(pchip.left() + 6.0, cy - pg.size().y / 2.0), pg, Color32::from_rgb(240, 178, 50));
+                            }
+                        } else if row.pending {
+                            let cell = Rect::from_x_y_ranges(col(3)..=(col(4) - 8.0), r.y_range());
+                            let cp = ui.painter_at(cell);
+                            let pg = cp.layout_no_wrap(crate::i18n::tr("Pending").into(), bold_font(11.0), Color32::from_rgb(240, 178, 50));
+                            let pchip = Rect::from_min_size(pos2(cell.left(), cy - 10.0), vec2(pg.size().x + 12.0, 20.0));
+                            cp.rect(pchip, 10.0, Color32::from_rgba_unmultiplied(240, 178, 50, 36), Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(240, 178, 50, 110)));
+                            cp.galley(pos2(pchip.left() + 6.0, cy - pg.size().y / 2.0), pg, Color32::from_rgb(240, 178, 50));
                         } else {
                             ui.painter().text(pos2(col(3), cy), Align2::LEFT_CENTER, "—", FontId::proportional(13.5), t.text_muted);
                         }

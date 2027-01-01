@@ -3529,8 +3529,12 @@ impl RustCord {
                 self.store.join_request_update(&r);
             }
             "GUILD_JOIN_REQUEST_DELETE" => {
-                if let Some(g) = Id::from_value(&d["guild_id"]).filter(|_| Id::from_value(&d["user_id"]) == self.store.me_id()) {
-                    self.store.join_requests.remove(&g);
+                if let Some(g) = Id::from_value(&d["guild_id"]) {
+                    if Id::from_value(&d["user_id"]) == self.store.me_id() {
+                        self.store.join_requests.remove(&g);
+                    } else if let Some(id) = Id::from_value(&d["id"]).or_else(|| Id::from_value(&d["user_id"])) {
+                        self.store.applicant_delete(g, id);
+                    }
                 }
             }
             "VOICE_STATE_UPDATE_BATCH" => {
