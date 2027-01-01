@@ -4411,6 +4411,10 @@ impl RustCord {
             prefs.overlay_notify_welcome = v;
             changed = true;
         }
+        if let Some(v) = toggle_row(ui, t, "Show Stream Viewers", "Shows who is watching your stream (and join/leave notices) inside the in-game overlay.", prefs.overlay_show_stream_viewers) {
+            prefs.overlay_show_stream_viewers = v;
+            changed = true;
+        }
         if changed {
             self.voice_ui.changed();
         }

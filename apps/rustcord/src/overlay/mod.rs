@@ -60,7 +60,7 @@ use crate::i18n::{tr, trf};
 use crate::voice_call::OverlayGame;
 use discord::model::{Id, User};
 use eframe::egui;
-use model::{Action, Browse, BrowseGuild, Chat, ImageKey, Line, Member, Model, Notice, NoticeKind, Voice};
+use model::{Action, Browse, BrowseGuild, Chat, ImageKey, Line, Member, Model, Notice, NoticeKind, Viewer, Voice};
 use std::collections::{HashMap, VecDeque};
 use thread::{Cmd, Config, Event};
 use std::hash::{Hash, Hasher};
@@ -596,6 +596,25 @@ impl RustCord {
         true
     }
 
+    /// In game, someone joined (or left) your Go Live stream. Shown by the
+    /// Notifications widget alongside Discord's own notices.
+    pub(crate) fn overlay_stream_viewer(&mut self, viewer: Id, joined: bool) {
+        let prefs = &self.voice_ui.prefs;
+        if !prefs.game_overlay || !prefs.overlay_show_stream_viewers || self.overlay.window.is_none() {
+            return;
+        }
+        let profile = if self.store.me_id() == Some(viewer) {
+            self.store.me.as_ref()
+        } else {
+            self.store.users.get(&viewer)
+        };
+        let name = profile.map(|u| u.display_name().to_string()).unwrap_or_else(|| tr("A viewer").to_string());
+        let url = profile.map(avatar_url);
+        let avatar = url.map(|u| self.overlay_image(u, AVATAR_PX, true));
+        let body = tr(if joined { "started watching your stream" } else { "stopped watching your stream" }).to_string();
+        self.overlay.notice(NoticeKind::StreamViewer, name, body, avatar);
+    }
+
     /// A picture for the overlay (`round` for avatars), asked for if it isn't there yet.
     fn overlay_image(&mut self, url: String, px: u32, round: bool) -> ImageKey {
         let key = image_key(&url, px);
@@ -658,6 +677,7 @@ impl RustCord {
             prefs.overlay_only_speaking,
             prefs.overlay_max_users,
             prefs.overlay_clickable,
+            prefs.overlay_show_stream_viewers,
             prefs.overlay_chat_solid.to_bits(),
         )
             .hash(&mut h);
@@ -676,6 +696,21 @@ impl RustCord {
             }
             for user in self.overlay_member_ids(v.channel) {
                 self.overlay_member_ref(v.channel, user).hash(&mut h);
+            }
+            if let Some(g) = &self.go_live {
+                g.viewers.hash(&mut h);
+                for uid in &g.viewers {
+                    if let Some(u) = self.store.users.get(uid) {
+                        u.display_name().hash(&mut h);
+                    }
+                }
+            } else if let Some(w) = self.watching.iter().find(|w| w.channel == v.channel) {
+                (true, &w.viewers).hash(&mut h);
+                for uid in &w.viewers {
+                    if let Some(u) = self.store.users.get(uid) {
+                        u.display_name().hash(&mut h);
+                    }
+                }
             }
         }
         if let Some(at) = self.overlay.browse {
@@ -739,6 +774,7 @@ impl RustCord {
             only_speaking: prefs.overlay_only_speaking,
             max_users: prefs.overlay_max_users as usize,
             clickable_regions: prefs.overlay_clickable,
+            show_stream_viewers: prefs.overlay_show_stream_viewers,
             voice: None,
             chat: None,
             chat_wanted: self.overlay.unlocked && !self.overlay.chat_closed,
@@ -764,6 +800,32 @@ impl RustCord {
             } else {
                 tr("RTC Connecting…")
             };
+            let (viewer_ids, stream_watching) = if let Some(g) = self.go_live.as_ref().filter(|g| g.channel == channel) {
+                (g.viewers.clone(), false)
+            } else if let Some(w) = self.watching.iter().find(|w| w.channel == channel) {
+                (w.viewers.clone(), true)
+            } else {
+                (Vec::new(), false)
+            };
+            let viewer_raw: Vec<(Id, String, Option<String>)> = viewer_ids
+                .into_iter()
+                .map(|uid| {
+                    let profile = if self.store.me_id() == Some(uid) { self.store.me.as_ref() } else { self.store.users.get(&uid) };
+                    let nick = guild
+                        .and_then(|g| self.store.members.get(&(g, uid)).and_then(|m| m.nick.as_deref()).filter(|n| !n.is_empty()));
+                    let raw_name = discord::looks::name(uid).or(nick).or_else(|| profile.map(User::display_name)).unwrap_or("Viewer");
+                    let name = if nick.is_none() && profile.is_some_and(crate::streamer::cuts_name) {
+                        crate::streamer::conceal(raw_name)
+                    } else {
+                        raw_name.to_string()
+                    };
+                    (uid, name, profile.map(avatar_url))
+                })
+                .collect();
+            let stream_viewers: Vec<Viewer> = viewer_raw
+                .into_iter()
+                .map(|(uid, name, url)| Viewer { id: uid, name, avatar: url.map(|u| self.overlay_image(u, AVATAR_PX, true)) })
+                .collect();
             model.voice = Some(Voice {
                 channel_name: self.store.channels.get(&channel).map(crate::store::Store::channel_label).unwrap_or_default(),
                 guild_name,
@@ -777,6 +839,8 @@ impl RustCord {
                 can_go_live: self.can_go_live(),
                 status: status.to_string(),
                 connected,
+                stream_viewers,
+                stream_watching,
             });
         }
         if let Some(channel) = self.overlay_chat_shown() {
@@ -949,6 +1013,8 @@ mod tests {
             can_go_live: true,
             status: "Voice Connected".into(),
             connected: true,
+            stream_viewers: vec![],
+            stream_watching: false,
         };
         let line = |id: u64, author: &str, text: &str, grouped: bool| Line { id: Id(id << 22), author: author.into(), avatar: None, time: "14:05".into(), text: text.into(), grouped };
         let chat = Chat {
@@ -986,6 +1052,7 @@ mod tests {
             chat_solid: 0.6,
             browse: None,
             notices,
+            show_stream_viewers: true,
         }
     }
 

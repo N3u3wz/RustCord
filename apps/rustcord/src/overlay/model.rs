@@ -24,6 +24,8 @@ pub struct Model {
     pub max_users: usize,
     /// "Enable overlay clickable regions".
     pub clickable_regions: bool,
+    /// Show who is watching your stream (or the stream you're watching) in the voice widget.
+    pub show_stream_viewers: bool,
     pub voice: Option<Voice>,
     pub chat: Option<Chat>,
     /// Unlocked with no chat to show: a channel can be picked for one (not
@@ -58,6 +60,17 @@ pub struct Voice {
     /// "Voice Connected", or how the connection is doing.
     pub status: String,
     pub connected: bool,
+    /// People watching your Go Live stream (or the active watched stream when not streaming).
+    pub stream_viewers: Vec<Viewer>,
+    /// True when `stream_viewers` is for a stream you're watching rather than your own.
+    pub stream_watching: bool,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct Viewer {
+    pub id: Id,
+    pub name: String,
+    pub avatar: Option<ImageKey>,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -140,6 +153,8 @@ pub enum NoticeKind {
     Welcome,
     /// A message: clicked, it opens in the overlay chat.
     Message { channel: Id },
+    /// Someone started or stopped watching your live stream.
+    StreamViewer,
 }
 
 /// What the overlay asks RustCord to do.

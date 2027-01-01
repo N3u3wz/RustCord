@@ -656,6 +656,8 @@ pub struct VoicePrefs {
     /// notification) and "Welcome" (a notice when the overlay opens).
     pub overlay_notify_messages: bool,
     pub overlay_notify_welcome: bool,
+    /// Show who is watching your stream inside the in-game overlay voice widget.
+    pub overlay_show_stream_viewers: bool,
     /// The overlay's widgets and where they are.
     pub overlay_widgets: OverlayLayout,
     /// Games the overlay is turned off for (Settings > Game Overlay > Games,
@@ -750,6 +752,7 @@ impl Default for VoicePrefs {
             overlay_clickable: true,
             overlay_notify_messages: true,
             overlay_notify_welcome: true,
+            overlay_show_stream_viewers: true,
             overlay_widgets: OverlayLayout::default(),
             overlay_off_games: Vec::new(),
             silent_calls_default: false,
@@ -814,6 +817,7 @@ impl VoicePrefs {
         self.overlay_clickable = old.overlay_clickable;
         self.overlay_notify_messages = old.overlay_notify_messages;
         self.overlay_notify_welcome = old.overlay_notify_welcome;
+        self.overlay_show_stream_viewers = old.overlay_show_stream_viewers;
         self.overlay_widgets = old.overlay_widgets;
         self.overlay_off_games = old.overlay_off_games;
     }
