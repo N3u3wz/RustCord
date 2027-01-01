@@ -350,6 +350,10 @@ pub struct MemberInfo {
     pub roles: Vec<Id>,
     /// The display name style they set for this server.
     pub styles: Option<DisplayNameStyle>,
+    /// Whether this member still needs to complete membership screening.
+    pub pending: bool,
+    /// Guild member flags bitfield.
+    pub flags: u64,
     /// When RustCord last heard something new about them.
     pub changed: Option<Instant>,
     /// When it last heard of them at all.
@@ -359,13 +363,24 @@ pub struct MemberInfo {
 impl MemberInfo {
     /// Of a member object, in whatever names the member.
     fn read(m: &Value) -> Self {
-        Self { nick: m["nick"].as_str().map(String::from), roles: ids(&m["roles"]), styles: member_styles(m), ..Default::default() }
+        Self {
+            nick: m["nick"].as_str().map(String::from),
+            roles: ids(&m["roles"]),
+            styles: member_styles(m),
+            pending: m["pending"].as_bool().unwrap_or(false),
+            flags: m["flags"].as_u64().unwrap_or(0),
+            ..Default::default()
+        }
     }
 
     /// Whether `now` says nothing new. (Not everything that has a member
     /// tells their style.)
     pub(crate) fn same(&self, now: &Self) -> bool {
-        self.nick == now.nick && self.roles == now.roles && (now.styles.is_none() || self.styles == now.styles)
+        self.nick == now.nick
+            && self.roles == now.roles
+            && self.pending == now.pending
+            && self.flags == now.flags
+            && (now.styles.is_none() || self.styles == now.styles)
     }
 }
 
@@ -764,6 +779,8 @@ pub struct Store {
     pub join_request_guilds: HashMap<Id, JoinGuild>,
     /// /users/@me/join-request-guilds has answered since READY.
     pub join_request_guilds_fetched: bool,
+    /// Moderator-visible guild member join requests / applicants, by guild.
+    pub guild_applicants: HashMap<Id, GuildApplicants>,
     /// Each server's scheduled events that haven't ended: live ones first,
     /// then by start (Discord web's order).
     pub events: HashMap<Id, Vec<ScheduledEvent>>,
@@ -908,6 +925,61 @@ impl JoinRequest {
     fn done(&self) -> bool {
         self.status == "APPROVED" && self.seen
     }
+}
+
+/// A moderator-visible applicant join request for a guild.
+#[derive(Clone, Debug)]
+pub struct Applicant {
+    pub id: Id,
+    pub user_id: Id,
+    pub user: Option<User>,
+    /// SUBMITTED, APPROVED, or REJECTED.
+    pub status: String,
+    pub created_at: Option<String>,
+    pub rejection_reason: Option<String>,
+    pub form_responses: Vec<(String, String)>,
+    pub interview_channel_id: Option<Id>,
+}
+
+impl Applicant {
+    pub fn from_value(v: &Value) -> Option<Self> {
+        let id = Id::from_value(&v["join_request_id"]).or_else(|| Id::from_value(&v["id"]))?;
+        let user_id = Id::from_value(&v["user_id"]).or_else(|| Id::from_value(&v["user"]["id"]))?;
+        let user = User::deserialize(&v["user"]).ok().filter(|u| u.id.0 != 0);
+        let status = v["application_status"].as_str().unwrap_or("SUBMITTED").to_string();
+        let created_at = v["created_at"].as_str().map(String::from);
+        let rejection_reason = v["rejection_reason"].as_str().filter(|s| !s.is_empty()).map(String::from);
+        let interview_channel_id = Id::from_value(&v["interview_channel_id"]);
+        let form_responses = v["form_responses"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let q = item["label"].as_str().or_else(|| item["description"].as_str()).unwrap_or("Response").to_string();
+                        let a = if let Some(s) = item["response"].as_str() {
+                            s.to_string()
+                        } else if let Some(b) = item["response"].as_bool() {
+                            if b { "Accepted".to_string() } else { "Declined".to_string() }
+                        } else if let Some(list) = item["response"].as_array() {
+                            list.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")
+                        } else {
+                            return None;
+                        };
+                        Some((q, a))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self { id, user_id, user, status, created_at, rejection_reason, form_responses, interview_channel_id })
+    }
+}
+
+/// Cached moderator applicant list for a single guild.
+#[derive(Clone, Debug, Default)]
+pub struct GuildApplicants {
+    pub items: Vec<Applicant>,
+    pub total: Option<u64>,
+    pub fetched_status: Option<String>,
 }
 
 /// A server you applied to, as much as Discord tells someone outside it.
@@ -1169,6 +1241,7 @@ impl Store {
         self.join_requests.clear();
         self.join_request_guilds.clear();
         self.join_request_guilds_fetched = false;
+        self.guild_applicants.clear();
         for r in d["guild_join_requests"].as_array().into_iter().flatten() {
             self.join_request_update(r);
         }
@@ -3696,9 +3769,11 @@ impl Store {
 
     /// A join request of yours (READY's `guild_join_requests`, the
     /// GUILD_JOIN_REQUEST_* events' `request`, or a PUT's answer).
+    /// Non-`@me` requests update the moderator-visible applicant queue.
     pub fn join_request_update(&mut self, v: &Value) {
         let Some(g) = Id::from_value(&v["guild_id"]) else { return };
         if Id::from_value(&v["user_id"]).is_some_and(|u| Some(u) != self.me_id()) {
+            self.applicant_update(g, v);
             return;
         }
         let r = JoinRequest::from_value(v);
@@ -3707,6 +3782,34 @@ impl Store {
         } else {
             self.join_requests.insert(g, r);
         }
+    }
+
+    /// Update a guild's moderator-visible applicant entry from a gateway
+    /// event or HTTP response.
+    pub fn applicant_update(&mut self, guild: Id, v: &Value) {
+        let Some(app) = Applicant::from_value(v) else { return };
+        let bucket = self.guild_applicants.entry(guild).or_default();
+        if let Some(slot) = bucket.items.iter_mut().find(|a| a.id == app.id || a.user_id == app.user_id) {
+            *slot = app;
+        } else {
+            bucket.items.insert(0, app);
+        }
+        bucket.total = Some(bucket.items.iter().filter(|a| a.status == "SUBMITTED").count() as u64);
+    }
+
+    /// Remove a deleted applicant entry from a guild's moderator queue.
+    pub fn applicant_delete(&mut self, guild: Id, request_or_user: Id) {
+        if let Some(bucket) = self.guild_applicants.get_mut(&guild) {
+            bucket.items.retain(|a| a.id != request_or_user && a.user_id != request_or_user);
+            bucket.total = Some(bucket.items.iter().filter(|a| a.status == "SUBMITTED").count() as u64);
+        }
+    }
+
+    /// Count of submitted (pending approval) applicants currently known for `guild`.
+    pub fn pending_applicant_count(&self, guild: Id) -> usize {
+        self.guild_applicants
+            .get(&guild)
+            .map_or(0, |b| b.items.iter().filter(|a| a.status == "SUBMITTED").count())
     }
 
     /// A server you applied to (an entry of /users/@me/join-request-guilds,
