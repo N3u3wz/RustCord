@@ -546,6 +546,22 @@ fn composer_emoji_spans(text: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
+/// Which side of the line a paragraph starts from (mirrors quotes for RTL).
+fn block_is_rtl(block: &Block) -> bool {
+    match block {
+        Block::Line { inlines, .. } => inlines
+            .iter()
+            .find_map(|item| match item {
+                Inline::Text(s, _) | Inline::Link { text: s, .. } if s.chars().any(char::is_alphabetic) => {
+                    egui::epaint::text::plaintext_levels(s).map(|(rtl, _)| rtl)
+                }
+                _ => None,
+            })
+            .unwrap_or(false),
+        Block::Code { .. } => false,
+    }
+}
+
 /// The selection on the message box's right-to-left rows. egui highlights a
 /// row's selection from the first selected character's x to the last one's,
 /// which is backwards (so nothing) where the row runs right to left; this
@@ -989,24 +1005,29 @@ fn paint_misspellings(ui: &Ui, out: &egui::text_edit::TextEditOutput, text: &str
     let red = Color32::from_rgb(240, 71, 71);
     for r in ranges {
         let (a, b) = (text[..r.start].chars().count(), text[..r.end].chars().count());
-        let start = out.galley.pos_from_ccursor(egui::text::CCursor::new(a));
-        // (Stay on the word's row when it ends exactly at a wrap.)
-        let end = out.galley.pos_from_cursor(&out.galley.from_ccursor(egui::text::CCursor { index: b, prefer_next_row: false }));
-        if (start.top() - end.top()).abs() > 1.0 || end.left() <= start.left() {
-            continue;
-        }
-        let y = out.galley_pos.y + start.bottom() - 2.0;
-        let (x0, x1) = (out.galley_pos.x + start.left(), out.galley_pos.x + end.left());
-        let mut points = Vec::new();
-        let mut x = x0;
-        let mut up = false;
-        while x <= x1 {
-            points.push(pos2(x, y + if up { -1.0 } else { 1.0 }));
-            up = !up;
-            x += 2.0;
-        }
-        if points.len() > 1 {
-            painter.add(egui::Shape::line(points, Stroke::new(1.0_f32, red)));
+        let mut row_start = 0usize;
+        for row in &out.galley.rows {
+            let row_end = row_start + row.glyphs.len();
+            if a < row_end && b > row_start {
+                let lo = a.saturating_sub(row_start);
+                let hi = (b - row_start).min(row.glyphs.len());
+                let y = out.galley_pos.y + row.rect.bottom() - 2.0;
+                for (span_l, span_r) in super::selection::row_spans(row, lo..hi) {
+                    let (x0, x1) = (out.galley_pos.x + span_l, out.galley_pos.x + span_r);
+                    let mut points = Vec::new();
+                    let mut x = x0;
+                    let mut up = false;
+                    while x <= x1 {
+                        points.push(pos2(x, y + if up { -1.0 } else { 1.0 }));
+                        up = !up;
+                        x += 2.0;
+                    }
+                    if points.len() > 1 {
+                        painter.add(egui::Shape::line(points, Stroke::new(1.0_f32, red)));
+                    }
+                }
+            }
+            row_start = row_end + usize::from(row.ends_with_newline);
         }
     }
 }
@@ -6802,17 +6823,30 @@ impl RustCord {
                 Block::Line { kind, inlines, .. } => (inlines.is_empty(), *kind == LineKind::Normal),
                 Block::Code { .. } => (false, false),
             };
+            let rtl_quote = bidi != BidiMode::LeftToRight && block_is_rtl(block);
             let content = |ui: &mut Ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let (bar, _) = ui.allocate_exact_size(vec2(4.0, line), Sense::hover());
-                ui.add_space(12.0);
-                let mut draw = |ui: &mut Ui| self.render_block(t, ui, m, block, block_index, render_key, quote_first, base, emoji_size, lh, quote_color, forced, bidi, actions);
-                if text && !blank {
-                    draw(ui);
-                } else if !blank {
-                    ui.vertical(draw);
+                if rtl_quote {
+                    let mut draw = |ui: &mut Ui| self.render_block(t, ui, m, block, block_index, render_key, quote_first, base, emoji_size, lh, quote_color, forced, bidi, actions);
+                    if text && !blank {
+                        draw(ui);
+                    } else if !blank {
+                        ui.vertical(draw);
+                    }
+                    ui.add_space(12.0);
+                    let (bar, _) = ui.allocate_exact_size(vec2(4.0, line), Sense::hover());
+                    bar
+                } else {
+                    let (bar, _) = ui.allocate_exact_size(vec2(4.0, line), Sense::hover());
+                    ui.add_space(12.0);
+                    let mut draw = |ui: &mut Ui| self.render_block(t, ui, m, block, block_index, render_key, quote_first, base, emoji_size, lh, quote_color, forced, bidi, actions);
+                    if text && !blank {
+                        draw(ui);
+                    } else if !blank {
+                        ui.vertical(draw);
+                    }
+                    bar
                 }
-                bar
             };
             let row = if text { ui.horizontal(content) } else { ui.horizontal_top(content) };
             let bar = Rect::from_min_max(row.inner.min, pos2(row.inner.right(), row.response.rect.bottom()));
