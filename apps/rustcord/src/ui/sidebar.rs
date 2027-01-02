@@ -25,6 +25,7 @@ const DM_CLEAR_LOG: u16 = 29;
 const DM_COPY_USER: u16 = 30;
 const DM_RING: u16 = 31;
 const DM_SILENT_CALL: u16 = 32;
+const DM_CHAT_TAB: u16 = 33;
 /// The DM menu's Favorites rows (after the mute lengths).
 const DM_FAV_ADD: u16 = 40;
 const DM_FAV_REMOVE: u16 = 41;
@@ -3795,6 +3796,7 @@ impl RustCord {
         }
         rows.push(Row::Sep);
         rows.push(row(Some(icon::PIN), if is_pinned { "Unpin" } else { "Pin" }, false, true, 1));
+        rows.push(row(None, if self.has_chat_tab(id) { "Remove chat tab" } else { "Add as a chat tab" }, false, true, DM_CHAT_TAB));
         rows.extend(self.dm_group_rows(id, dm_group_code));
         rows.push(Row::Sep);
         if person.is_some() {
@@ -3894,6 +3896,13 @@ impl RustCord {
                 self.start_dm_call(id, ring);
             }
             Some(DM_SILENT_CALL) => self.start_dm_call(id, false),
+            Some(DM_CHAT_TAB) => {
+                if self.has_chat_tab(id) {
+                    self.close_chat_tab(id);
+                } else {
+                    self.add_chat_tab(id);
+                }
+            }
             Some(DM_RING) => {
                 if let Some((channel, user, _)) = ring {
                     self.ring_person(channel, user);

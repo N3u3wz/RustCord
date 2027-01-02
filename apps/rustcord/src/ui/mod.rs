@@ -411,6 +411,119 @@ impl RustCord {
                 if let Some(fwd) = nav {
                     self.navigate_history(fwd);
                 }
+                // Chat tabs pinned next to Back / Forward arrows (right-click a
+                // channel or DM → "Add as a chat tab").
+                if main && !self.chat_tabs.is_empty() && x > left + 40.0 {
+                    let room = (x - left - 8.0).max(0.0);
+                    let count = self.chat_tabs.len();
+                    let tab_w = ((room - 4.0 * count.saturating_sub(1) as f32) / count as f32).clamp(56.0, 156.0);
+                    let mut switch_tab: Option<discord::Id> = None;
+                    let mut close_tab: Option<discord::Id> = None;
+                    let mut close_others: Option<discord::Id> = None;
+                    let mut close_all = false;
+                    let mut swap_tabs: Option<(usize, usize)> = None;
+                    let drag_id = egui::Id::new("chat_tab_drag");
+                    let mut dragging: Option<usize> = ctx.data(|d| d.get_temp(drag_id));
+                    let mut tx = left + 4.0;
+                    for (i, tab) in self.chat_tabs.iter().enumerate() {
+                        if tx + 48.0 > x {
+                            break;
+                        }
+                        let w = tab_w.min(x - tx);
+                        let r = Rect::from_min_size(pos2(tx, bar.center().y - 12.0), vec2(w, 24.0));
+                        tx += w + 4.0;
+                        let active = self.current_channel == Some(tab.channel);
+                        let unread = self.store.is_unread(tab.channel);
+                        let ch_info = self.store.channels.get(&tab.channel);
+                        let is_dm = ch_info.is_some_and(|c| c.guild_id.is_none());
+                        let label = ch_info.map(crate::store::Store::channel_label).unwrap_or_else(|| self.store.channel_name(tab.channel));
+                        let glyph = if is_dm { "@" } else { "#" };
+                        let resp = ui
+                            .interact(r, egui::Id::new(("chat_tab", tab.channel.0)), Sense::click_and_drag())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(&label);
+                        if resp.drag_started() {
+                            dragging = Some(i);
+                            ctx.data_mut(|d| d.insert_temp(drag_id, i));
+                        }
+                        if resp.drag_stopped() {
+                            dragging = None;
+                            ctx.data_mut(|d| d.remove::<usize>(drag_id));
+                        }
+                        if let Some(from) = dragging.filter(|&f| f != i && resp.hovered()) {
+                            swap_tabs = Some((from, i));
+                            ctx.data_mut(|d| d.insert_temp(drag_id, i));
+                        }
+                        let bg = if active {
+                            t.bg_selected
+                        } else if resp.hovered() {
+                            t.bg_hover
+                        } else {
+                            t.bg_secondary.gamma_multiply(0.55)
+                        };
+                        ui.painter().rect_filled(r, 6.0, bg);
+                        if active {
+                            ui.painter().rect_filled(Rect::from_min_max(pos2(r.left() + 6.0, r.bottom() - 2.0), pos2(r.right() - 6.0, r.bottom())), 1.0, t.accent);
+                        }
+                        let show_close = active || resp.hovered();
+                        let close_w = if show_close { 18.0 } else { 0.0 };
+                        let fg = if active || unread { t.header_primary } else { t.interactive_normal };
+                        let prefix = if unread && !active { format!("• {glyph} ") } else { format!("{glyph} ") };
+                        let text_room = (r.width() - 12.0 - close_w).max(16.0);
+                        let mut job = egui::text::LayoutJob::simple_singleline(format!("{prefix}{label}"), crate::style::medium(12.5), fg);
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(text_room);
+                        let g = ui.painter().layout_job(job);
+                        ui.painter().galley(pos2(r.left() + 6.0, r.center().y - g.size().y / 2.0), g, fg);
+
+                        let mut close_clicked = false;
+                        if show_close {
+                            let cr = Rect::from_center_size(pos2(r.right() - 9.0, r.center().y), vec2(14.0, 14.0));
+                            let cresp = ui.interact(cr, egui::Id::new(("chat_tab_close", tab.channel.0)), Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if cresp.hovered() {
+                                ui.painter().rect_filled(cr, 3.0, t.bg_selected);
+                            }
+                            ui.painter().text(cr.center(), Align2::CENTER_CENTER, "×", FontId::proportional(13.0), if cresp.hovered() { t.header_primary } else { t.text_muted });
+                            if cresp.clicked() {
+                                close_clicked = true;
+                                close_tab = Some(tab.channel);
+                            }
+                        }
+                        if !close_clicked && resp.clicked() {
+                            switch_tab = Some(tab.channel);
+                        }
+                        if resp.middle_clicked() {
+                            close_tab = Some(tab.channel);
+                        }
+                        resp.context_menu(|ui| {
+                            if ui.button(crate::i18n::tr("Close")).clicked() {
+                                close_tab = Some(tab.channel);
+                                ui.close_menu();
+                            }
+                            if ui.button(crate::i18n::tr("Close Others")).clicked() {
+                                close_others = Some(tab.channel);
+                                ui.close_menu();
+                            }
+                            if ui.button(crate::i18n::tr("Close All")).clicked() {
+                                close_all = true;
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                    left = tx.min(x);
+                    if let Some((from, to)) = swap_tabs {
+                        self.move_chat_tab(from, to);
+                    }
+                    if let Some(ch) = close_tab {
+                        self.close_chat_tab(ch);
+                    } else if let Some(ch) = close_others {
+                        self.close_other_chat_tabs(ch);
+                    } else if close_all {
+                        self.close_all_chat_tabs();
+                    } else if let Some(ch) = switch_tab {
+                        self.switch_chat_tab(ch);
+                    }
+                }
                 if let Some(at) = open_inbox {
                     if self.inbox.take().is_none() {
                         self.open_inbox(at);
@@ -429,33 +542,35 @@ impl RustCord {
                         ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
                     }
                 }
-                // Where you are, centred.
+                // Where you are, centred (hidden if chat tabs occupy the center).
                 // Discord: 14 px medium, a 16 px icon (4 px corners) 8 px before it.
                 let mut free = Rect::from_min_max(pos2(left, bar.top()), pos2(x, bar.bottom()));
                 if let Some((icon_url, label)) = location {
                     let galley = ui.painter().layout_no_wrap(label, crate::style::medium(14.0), t.text_normal);
                     let w = galley.size().x + if icon_url.is_some() { 24.0 } else { 0.0 };
                     let mut pos = pos2(bar.center().x - w / 2.0, bar.center().y);
-                    if let Some(u) = icon_url {
-                        let r = Rect::from_center_size(pos2(pos.x + 8.0, pos.y), vec2(16.0, 16.0));
-                        if let Some(a) = u.strip_prefix("acronym:") {
-                            ui.painter().rect_filled(r, 4.0, Color32::from_rgb(15, 15, 29));
-                            ui.painter().with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, a, crate::style::medium(6.0), t.text_normal);
-                        } else if let Some(g) = u.strip_prefix("glyph:") {
-                            paint_icon(ui.painter(), r, g, t.interactive_normal);
-                        } else if u == "discover:" {
-                            egui::Image::new(add_server::tinted_svg("title-discover", add_server::RAIL_DISCOVER, t.interactive_normal)).paint_at(ui, r);
-                        } else if u == "logo:" {
-                            let c = t.interactive_normal;
-                            let rgb = (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32;
-                            egui::Image::new(brand_icons::discord_logo(rgb)).paint_at(ui, r);
-                        } else {
-                            egui::Image::new(u).rounding(4.0).paint_at(ui, r);
+                    if self.chat_tabs.is_empty() || (pos.x >= left + 8.0 && pos.x + w <= x - 8.0) {
+                        if let Some(u) = icon_url {
+                            let r = Rect::from_center_size(pos2(pos.x + 8.0, pos.y), vec2(16.0, 16.0));
+                            if let Some(a) = u.strip_prefix("acronym:") {
+                                ui.painter().rect_filled(r, 4.0, Color32::from_rgb(15, 15, 29));
+                                ui.painter().with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, a, crate::style::medium(6.0), t.text_normal);
+                            } else if let Some(g) = u.strip_prefix("glyph:") {
+                                paint_icon(ui.painter(), r, g, t.interactive_normal);
+                            } else if u == "discover:" {
+                                egui::Image::new(add_server::tinted_svg("title-discover", add_server::RAIL_DISCOVER, t.interactive_normal)).paint_at(ui, r);
+                            } else if u == "logo:" {
+                                let c = t.interactive_normal;
+                                let rgb = (c.r() as u32) << 16 | (c.g() as u32) << 8 | c.b() as u32;
+                                egui::Image::new(brand_icons::discord_logo(rgb)).paint_at(ui, r);
+                            } else {
+                                egui::Image::new(u).rounding(4.0).paint_at(ui, r);
+                            }
+                            pos.x += 24.0;
                         }
-                        pos.x += 24.0;
+                        free.min.x = pos.x + galley.size().x;
+                        ui.painter().galley(pos2(pos.x, pos.y - galley.size().y / 2.0), galley, t.text_normal);
                     }
-                    free.min.x = pos.x + galley.size().x;
-                    ui.painter().galley(pos2(pos.x, pos.y - galley.size().y / 2.0), galley, t.text_normal);
                 }
                 if main && self.prefs.usage_in_title {
                     self.usage_readout(ui, &t, free);
