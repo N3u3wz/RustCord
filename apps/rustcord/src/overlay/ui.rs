@@ -528,39 +528,51 @@ fn voice_widget(ui: &mut Ui, input: &Input, flipped: bool, out: &mut Output) {
             let r = if flipped { ui.with_layout(Layout::right_to_left(Align::Center), row).response } else { ui.horizontal(row).response };
             widest = widest.max(r.rect.width());
         }
-        // Stream viewers strip: shows who is watching your stream (or the
-        // stream you're watching) right inside the game overlay.
+        // Stream viewers section: eye icon + viewer count header, followed by
+        // an individual row for every viewer watching your stream (or the
+        // stream you're watching).
         if model.show_stream_viewers {
             if let Some(voice) = &model.voice {
                 if voice.live || voice.stream_watching {
                     let count = voice.stream_viewers.len();
-                    let row = |ui: &mut Ui| {
+                    let header = |ui: &mut Ui| {
                         ui.multiply_opacity(if input.unlocked { 1.0 } else { 0.85 });
                         ui.spacing_mut().item_spacing.x = 6.0;
                         pill(ui, |ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             let _ = live_tag(ui, false);
-                            if count == 0 {
-                                ui.label(egui::RichText::new(tr("No viewers yet")).font(medium(11.5)).color(Color32::from_white_alpha(170)));
+                            ui.label(egui::RichText::new(icon::EYE).font(icon_font(13.0)).color(TEXT_DEFAULT));
+                            let label = if count == 0 {
+                                tr("No viewers yet").to_string()
                             } else {
-                                for viewer in voice.stream_viewers.iter().take(6) {
-                                    avatar(ui, input, viewer.avatar, viewer.id.0, &viewer.name, 18.0, false);
-                                }
-                                if count > 6 {
-                                    let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                                    ui.painter().circle_filled(r.center(), 9.0, SHADE);
-                                    ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("+{}", count - 6), bold_font(9.5), TEXT_DEFAULT);
-                                }
-                                let names: String = voice.stream_viewers.iter().take(3).map(|v| v.name.as_str()).collect::<Vec<_>>().join(", ");
-                                let suffix = if count > 3 { format!(" +{}", count - 3) } else { String::new() };
-                                let label = format!("{count} watching: {names}{suffix}");
-                                ui.set_max_width(220.0);
-                                ui.add(egui::Label::new(egui::RichText::new(label).font(medium(11.5)).color(TEXT_DEFAULT)).truncate());
-                            }
+                                count.to_string()
+                            };
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .font(medium(11.5))
+                                    .color(if count == 0 { Color32::from_white_alpha(170) } else { TEXT_DEFAULT }),
+                            );
                         });
                     };
-                    let r = if flipped { ui.with_layout(Layout::right_to_left(Align::Center), row).response } else { ui.horizontal(row).response };
+                    let r = if flipped { ui.with_layout(Layout::right_to_left(Align::Center), header).response } else { ui.horizontal(header).response };
                     widest = widest.max(r.rect.width());
+
+                    let v_size = (size * 0.75).max(20.0);
+                    for viewer in &voice.stream_viewers {
+                        let row = |ui: &mut Ui| {
+                            ui.multiply_opacity(if input.unlocked { 1.0 } else { 0.85 });
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            avatar(ui, input, viewer.avatar, viewer.id.0, &viewer.name, v_size, false);
+                            pill(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.set_max_width(180.0);
+                                ui.add(egui::Label::new(egui::RichText::new(&viewer.name).font(medium(12.0)).color(TEXT_DEFAULT)).truncate());
+                                ui.label(egui::RichText::new(icon::EYE).font(icon_font(12.0)).color(Color32::from_white_alpha(150)));
+                            });
+                        };
+                        let r = if flipped { ui.with_layout(Layout::right_to_left(Align::Center), row).response } else { ui.horizontal(row).response };
+                        widest = widest.max(r.rect.width());
+                    }
                 }
             }
         }
