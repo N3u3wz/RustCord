@@ -66,6 +66,8 @@ pub enum ChannelAct {
     Unfavorite,
     /// "Pin Channel to Top" (true) / "Unpin Channel".
     Pin(bool),
+    /// Add or remove this channel from the title bar's chat tabs.
+    ToggleChatTab,
     /// Voice: show its people as avatars only, or with names again.
     HideNames,
     HideThreads,
@@ -199,6 +201,10 @@ impl RustCord {
         if !thread {
             let pinned = self.store.is_pinned_channel(ch);
             actions.push(item(None, crate::i18n::tr(if pinned { "Unpin Channel" } else { "Pin Channel to Top" }), ChannelAct::Pin(!pinned)));
+        }
+        if !channel_kind::is_forum(c.kind) && !self.store.is_hidden(c) {
+            let tabbed = self.has_chat_tab(ch);
+            actions.push(item(None, crate::i18n::tr(if tabbed { "Remove chat tab" } else { "Add as a chat tab" }), ChannelAct::ToggleChatTab));
         }
         actions.push(item(None, "Copy Link", ChannelAct::CopyLink));
 
@@ -503,6 +509,13 @@ impl RustCord {
             ChannelAct::Nickname => self.open_favorite_nickname(ch),
             ChannelAct::Unfavorite => self.remove_from_favorites(ch),
             ChannelAct::Pin(pin) => self.pin_channel(ch, pin),
+            ChannelAct::ToggleChatTab => {
+                if self.has_chat_tab(ch) {
+                    self.close_chat_tab(ch);
+                } else {
+                    self.add_chat_tab(ch);
+                }
+            }
             ChannelAct::CopyTopic => {
                 if let Some(topic) = self.store.channels.get(&ch).and_then(|c| c.topic.clone()) {
                     self.ctx.copy_text(topic);

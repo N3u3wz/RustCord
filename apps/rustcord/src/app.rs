@@ -708,6 +708,8 @@ pub struct RustCord {
     pub nav_back: Vec<NavEntry>,
     pub nav_forward: Vec<NavEntry>,
     pub nav_current: Option<NavEntry>,
+    /// Chat tabs pinned next to the title bar's back/forward arrows.
+    pub chat_tabs: Vec<crate::features::ChatTab>,
     /// Recent mentions popout (title bar inbox): anchor + result.
     pub inbox: Option<crate::ui::inbox::Inbox>,
     pub inbox_opened_frame: u64,
@@ -1410,6 +1412,7 @@ impl RustCord {
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             nav_current: None,
+            chat_tabs: Vec::new(),
             inbox: None,
             inbox_opened_frame: 0,
             saved: Default::default(),
@@ -1850,6 +1853,7 @@ impl RustCord {
         self.channel_history = nav.as_ref().map(|n| n.channel_history.clone()).unwrap_or_default();
         self.search_history = nav.as_ref().map(|n| n.search_history.clone()).unwrap_or_default();
         self.drafts = nav.as_ref().map(|n| n.drafts.iter().cloned().collect()).unwrap_or_default();
+        self.chat_tabs = nav.as_ref().map(|n| n.chat_tabs.clone()).unwrap_or_default();
         // The next account's READY says what it has folded.
         self.collapsed_synced = self.collapsed.clone();
         self.fold_save_at = None;
@@ -3763,6 +3767,7 @@ impl RustCord {
             search_history: self.search_history.clone(),
             // (Like Discord, an empty message box keeps no draft.)
             drafts: self.drafts.iter().filter(|(_, d)| !d.trim().is_empty()).map(|(&c, d)| (c, d.clone())).collect(),
+            chat_tabs: self.chat_tabs.clone(),
         };
         crate::features::save_nav(crate::features::nav_file(self.account).as_deref(), &nav);
     }
@@ -3860,6 +3865,7 @@ impl RustCord {
         self.member_windows.remove(&id);
         self.request_previews.remove(&id);
         self.last_channel.retain(|_, ch| *ch != id);
+        self.chat_tabs.retain(|tab| tab.channel != id);
         self.scroll_marks.borrow_mut().remove(&id);
         if self.scroll_restore.get().is_some_and(|(ch, ..)| ch == id) {
             self.scroll_restore.set(None);
@@ -3965,6 +3971,77 @@ impl RustCord {
         self.select_channel(target.channel);
         self.friends_open = target.friends;
         self.nav_current = Some(self.nav_here());
+    }
+
+    // ---- Title bar chat tabs ---------------------------------------------
+
+    pub fn has_chat_tab(&self, channel: Id) -> bool {
+        self.chat_tabs.iter().any(|t| t.channel == channel)
+    }
+
+    pub fn add_chat_tab(&mut self, channel: Id) {
+        if self.has_chat_tab(channel) {
+            self.switch_chat_tab(channel);
+            return;
+        }
+        let guild = self.store.channels.get(&channel).and_then(|c| c.guild_id);
+        self.chat_tabs.push(crate::features::ChatTab { channel, guild });
+        self.nav_dirty.set(Some(Instant::now()));
+    }
+
+    pub fn close_chat_tab(&mut self, channel: Id) {
+        let before = self.chat_tabs.len();
+        self.chat_tabs.retain(|t| t.channel != channel);
+        if self.chat_tabs.len() != before {
+            self.nav_dirty.set(Some(Instant::now()));
+        }
+    }
+
+    pub fn close_other_chat_tabs(&mut self, keep: Id) {
+        let before = self.chat_tabs.len();
+        self.chat_tabs.retain(|t| t.channel == keep);
+        if self.chat_tabs.len() != before {
+            self.nav_dirty.set(Some(Instant::now()));
+        }
+    }
+
+    pub fn close_all_chat_tabs(&mut self) {
+        if !self.chat_tabs.is_empty() {
+            self.chat_tabs.clear();
+            self.nav_dirty.set(Some(Instant::now()));
+        }
+    }
+
+    pub fn switch_chat_tab(&mut self, channel: Id) {
+        let guild = self.store.channels.get(&channel).and_then(|c| c.guild_id).or_else(|| {
+            self.chat_tabs.iter().find(|t| t.channel == channel).and_then(|t| t.guild)
+        });
+        self.current_guild = guild;
+        self.friends_open = false;
+        self.select_channel(Some(channel));
+    }
+
+    pub fn move_chat_tab(&mut self, from: usize, to: usize) {
+        if from < self.chat_tabs.len() && to < self.chat_tabs.len() && from != to {
+            let tab = self.chat_tabs.remove(from);
+            self.chat_tabs.insert(to, tab);
+            self.nav_dirty.set(Some(Instant::now()));
+        }
+    }
+
+    pub fn cycle_chat_tab(&mut self, delta: isize) {
+        let len = self.chat_tabs.len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.current_channel.and_then(|c| self.chat_tabs.iter().position(|t| t.channel == c));
+        let next = match cur {
+            Some(i) => (i as isize + delta).rem_euclid(len as isize) as usize,
+            None if delta >= 0 => 0,
+            None => len - 1,
+        };
+        let ch = self.chat_tabs[next].channel;
+        self.switch_chat_tab(ch);
     }
 
     /// Developer aid for screenshots: RUSTCORD_DEV_VIEW=dm | dm-game |

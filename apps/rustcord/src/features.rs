@@ -1349,6 +1349,13 @@ fn merge_changed(on_disk: Option<serde_json::Value>, seen: Option<&serde_json::V
 /// server's last channel and how far its channel list was scrolled, and the
 /// categories you folded (`nav.json` beside `prefs.json`). Chat scroll
 /// positions are kept only while RustCord runs.
+/// A pinned chat tab shown in the title bar next to the back/forward arrows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChatTab {
+    pub channel: Id,
+    pub guild: Option<Id>,
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct NavState {
@@ -1376,6 +1383,8 @@ pub struct NavState {
     /// What was typed in each channel's message box and not sent (Discord
     /// web's DraftStore, kept per account across restarts too).
     pub drafts: Vec<(Id, String)>,
+    /// Chat tabs pinned to the title bar next to back/forward arrows.
+    pub chat_tabs: Vec<ChatTab>,
 }
 
 /// The file an account's place is kept in: `nav.json` in its config folder,
