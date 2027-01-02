@@ -134,8 +134,10 @@ impl StreamMix {
         let mut output: Option<Stereo> = None;
         let boost = crate::volume_limit() > 200;
         for input in inputs.iter() {
-            let volume = input.volume.load(Ordering::Relaxed);
-            let Some(frame) = input.playout.next(&input.receive, volume, enabled, stalled) else {
+            // Only the call loop accesses the receiver and its playout cursor.
+            let mut audio = input.audio.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Audio { receive, volume, playout } = &mut *audio;
+            let Some(frame) = playout.next(receive, volume.load(Ordering::Relaxed), enabled, stalled) else {
                 continue;
             };
             if let Some(presentation) = &frame.presentation {
